@@ -107,6 +107,73 @@ the pointer felt laggy and too fast. Measured, pointer events trailed the raw fr
 speeds, although Apple's accelerator still matched every event. The probe therefore uses
 AppKit's public `NSTouch`, which leaves the pointer feeling native.
 
+## How macOS scrolls
+
+Version 2 profiles also record the trackpad's `HIDScrollAccelCurves`, the live
+`HIDTrackpadScrollAcceleration` (the scroll curve index macOS uses, 0.3125 by
+default), and the scroll accelerator's resolution and rate (`hidutil dump
+services` shows `IOHIDScrollAccelerator` with Resolution 400 and Rate 67 on the
+MacBook Pro 14"). Sources: Apple's IOHIDFamily `IOHIDPointerScrollFilter.cpp`
+(`setupScrollAcceleration`), `IOHIDAcceleration.cpp`
+(`IOHIDScrollAccelerator::accelerate`) and `IOHIDAccelerationAlgorithm.cpp`.
+
+1. For each scroll event, `IOHIDScrollAccelerator` averages the last few deltas
+   and event gaps `t` (ms × rate/67, clamped to 1–150) and estimates
+   `velocity = (A·t² − B·t + C) · |Δ| · rate/67`, with `A = 0x2`, `B = 0x3bb` and
+   `C = 0x18041` in 16.16 fixed point.
+2. The parametric curve `f` (the same three segments as the pointer) receives
+   `velocity × rate / resolution`, and the event is scaled by `f(x) / velocity`.
+3. Apple's scroll deltas have no published physical scale, so Trackpad Plus keeps
+   the ratio `f(x) / (linear₀ · x)`, relative to the slow-speed slope of the
+   profile's first (slowest) curve, and anchors that slope to the finger: at speed
+   0 content moves as many logical pixels as the finger travels on the Linux
+   display. Other speeds keep Apple's relative change, including its lower
+   slow-speed slope at higher settings (0.925× at 0.3125 on the MacBook Pro 14"),
+   and the result does not depend on the speed the Mac used when exported.
+
+Assumed: scroll deltas count `resolution_dpi` per inch of finger travel (so the resolution
+cancels) and arrive at the multitouch tick. macOS does not publish that tick; a scroll check
+on a MacBook Pro 14" (M1 Pro, macOS 27.2.1) measured 239 Hz from touch frames against a
+120 Hz `HIDPointerReportRate`, so an unmeasured profile uses twice the report rate. As for the
+pointer, the converter places the last two of libinput's 64 `scroll_points` on Apple's tangent
+line, so extrapolation is exact up to the square-root knee and overshoots beyond it. On a
+31 units/mm sensor at 0.3125 it stays within 4.2 % of the model below 5 mm/s, 1.3 % at
+5–15 mm/s and 0.6 % above 15 mm/s.
+
+What two recordings on that Mac showed:
+
+- Apple's accelerated output (the fixed-point deltas, ×10 for points) follows this model at
+  the 239 Hz tick within ±7.3 % from 15 to 250 mm/s on the better of the two recordings and
+  ±14.2 % on the other, whose 60–120 mm/s band ran high; above 250 mm/s short flicks fall
+  below it, as Apple's 9-event running average lags.
+- On that curve, slow scrolling moved content about 0.65× the finger's travel. Trackpad Plus
+  keeps its 1:1 anchor at speed 0 (0.925× at 0.3125) instead, because content that lags the
+  finger feels heavy.
+- The point deltas apps receive are rounded: `CONVERT_SCROLL_FIXED_TO_COARSE` turns any
+  nonzero fraction into a whole point per tick, so at 5–15 mm/s macOS apps scrolled about
+  3.9× the finger's travel. Trackpad Plus does not copy that floor: on a non-Apple sensor
+  without Apple's smoothing it would amplify every small finger tremor, and its height
+  depends on each Mac's tick rate.
+
+### Scroll check
+
+The scroll model's tick rate and input scale come from the closed multitouch driver, so a
+30-second recording confirms them:
+
+```sh
+/tmp/trackpad-probe scroll.csv --scroll   # two fingers: very slow → normal → quick flicks
+python3 tools/macos/export-profile.py --check-scroll scroll.csv --profile <model>.json --write
+```
+
+The check keeps in-contact events only (no momentum) and measures the tick from the touch
+frames. Between consecutive nonzero fixed-point deltas it pairs Apple's accelerated output
+with the travel of the centroid of both touching fingers, then compares measured and modelled
+speed in finger-speed bands. It passes when at least three bands up to 250 mm/s, each with 20
+or more segments, stay within ±10 % of their common level; `--write` then stores the measured
+tick as `event_rate_hz` and a `verified` note. It also reports slow scrolling on Apple's curve
+and as apps receive it, and whether a different input scale would fit better. Add `--coalesce`
+to the probe to record with AppKit's default event coalescing, as ordinary apps have it.
+
 ## Trackpad resolution
 
 Trackpad Plus needs each trackpad's resolution in units per millimetre, because libinput's

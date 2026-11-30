@@ -2,21 +2,31 @@
 //
 //   swiftc -O tools/macos/probe.swift -o /tmp/trackpad-probe && /tmp/trackpad-probe probe.csv
 //   python3 tools/macos/export-profile.py --check probe.csv --profile PROFILE.json [--write]
-//   Option: --seconds N (default 30).
+//   /tmp/trackpad-probe scroll.csv --scroll
+//   python3 tools/macos/export-profile.py --check-scroll scroll.csv --profile PROFILE.json [--write]
+//   Options: --seconds N (default 30), --scroll (two-finger scrolling instead of the pointer),
+//   --coalesce (keep AppKit's default event coalescing, as ordinary apps have it).
 //
 // A full-screen window records every pointer event — the accelerated location and Apple's
 // unaccelerated counts (CGEvent fields 170/171) — plus AppKit's public NSTouch positions.
+// With --scroll it records every scroll event (AppKit's precise deltas, the CGEvent point
+// and fixed-point deltas, contact and momentum phases) and the centroid of all touching
+// fingers, since a two-finger touch set has no stable "first" finger.
 // It deliberately does not read the private MultitouchSupport framework: starting a device
 // there switches macOS to a slower, smoothed pointer path, so the pointer stops feeling
 // native while it runs. Nothing is sent anywhere; the CSV stays where you ask.
 import AppKit
 import Foundation
 
-let arguments = Array(CommandLine.arguments.dropFirst())
+var arguments = Array(CommandLine.arguments.dropFirst())
 func usage(_ reason: String = "") -> Never {
-    FileHandle.standardError.write((reason + "\nUsage: trackpad-probe OUTPUT.csv [--seconds 1...300]\n").data(using: .utf8)!)
+    FileHandle.standardError.write((reason + "\nUsage: trackpad-probe OUTPUT.csv [--seconds 1...300] [--scroll] [--coalesce]\n").data(using: .utf8)!)
     exit(2)
 }
+let scrollMode = arguments.contains("--scroll")
+// --coalesce keeps AppKit's default event coalescing, as ordinary apps have it.
+let coalesce = arguments.contains("--coalesce")
+arguments.removeAll { $0 == "--scroll" || $0 == "--coalesce" }
 guard let outputPath = arguments.first, !outputPath.hasPrefix("--"),
       arguments.count == 1 || (arguments.count == 3 && arguments[1] == "--seconds") else {
     usage()
@@ -42,6 +52,8 @@ final class Log {
         if let bin { speedBins[bin] += 1 }
     }
 
+    func countSpeed(_ bin: Int) { speedBins[bin] += 1 }
+
     func write(to url: URL, header: [String]) throws {
         try (header + lines).joined(separator: "\n").appending("\n").write(to: url, atomically: true, encoding: .utf8)
     }
@@ -64,8 +76,9 @@ final class ProbeView: NSView {
     override func touchesMoved(with event: NSEvent) { recordTouches(event) }
     override func touchesEnded(with event: NSEvent) { recordTouches(event) }
     override func touchesCancelled(with event: NSEvent) { recordTouches(event) }
-    override func mouseMoved(with event: NSEvent) { record(event) }
-    override func mouseDragged(with event: NSEvent) { record(event) }
+    override func mouseMoved(with event: NSEvent) { if !scrollMode { record(event) } }
+    override func mouseDragged(with event: NSEvent) { if !scrollMode { record(event) } }
+    override func scrollWheel(with event: NSEvent) { if scrollMode { recordScroll(event) } }
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 53 { finish() } // Escape
     }
@@ -92,11 +105,44 @@ final class ProbeView: NSView {
         log.add("P,\(event.timestamp),\(now),\(location.x),\(location.y),\(event.deltaX),\(event.deltaY),\(ux),\(uy),\(uxd),\(uyd),\(mx),\(my)", bin: bin)
     }
 
+    var lastCentroid: (time: TimeInterval, y: Double, ids: String)?
+
+    // One row per scroll event. phase/momentumPhase are NSEvent.Phase raw values: in-contact
+    // scrolling has a phase and no momentum phase; momentum follows the lift.
+    func recordScroll(_ event: NSEvent) {
+        guard let cg = event.cgEvent else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if started == nil && event.phase != [] { started = now }
+        let point = cg.getDoubleValueField(.scrollWheelEventPointDeltaAxis1)
+        let fixed = cg.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1)
+        let line = cg.getIntegerValueField(.scrollWheelEventDeltaAxis1)
+        let continuous = cg.getIntegerValueField(.scrollWheelEventIsContinuous)
+        log.add("S,\(event.timestamp),\(now),\(event.phase.rawValue),\(event.momentumPhase.rawValue),\(event.hasPreciseScrollingDeltas ? 1 : 0),\(event.scrollingDeltaX),\(event.scrollingDeltaY),\(point),\(fixed),\(line),\(continuous)")
+    }
+
     // NSTouch positions are normalised to the trackpad; deviceSize is in points (1/72 in).
     func recordTouches(_ event: NSEvent) {
         let touches = event.touches(matching: .any, in: self)
         let now = ProcessInfo.processInfo.systemUptime
-        let touching = touches.filter { $0.phase != .ended && $0.phase != .cancelled }
+        let touching = touches.filter { $0.phase != .ended && $0.phase != .cancelled && !(scrollMode && $0.isResting) }
+        if scrollMode {
+            // The centroid of every touching finger, with their identities to spot set changes.
+            guard !touching.isEmpty, let size = touching.first?.deviceSize else { return }
+            let x = touching.map { Double($0.normalizedPosition.x) }.reduce(0, +) / Double(touching.count)
+            let y = touching.map { Double($0.normalizedPosition.y) }.reduce(0, +) / Double(touching.count)
+            let ids = touching.map { String($0.identity.hash) }.sorted().joined(separator: ";")
+            if let last = lastCentroid, last.ids == ids, touching.count == 2 {
+                let gap = event.timestamp - last.time
+                if gap > 0 && gap < 0.05 {
+                    // Coverage bars only: finger speed in mm/s from the trackpad's height in points.
+                    let speed = abs(y - last.y) * Double(size.height) / 72 * 25.4 / gap
+                    log.countSpeed(speed < 30 ? 0 : speed < 150 ? 1 : 2)
+                }
+            }
+            lastCentroid = (event.timestamp, y, ids)
+            log.add("T,\(event.timestamp),\(now),\(touching.count),\(ids),\(x),\(y),\(size.width),\(size.height)", touch: true)
+            return
+        }
         guard let touch = touching.first ?? touches.first else { return }
         let position = touch.normalizedPosition, size = touch.deviceSize
         log.add("N,\(event.timestamp),\(now),\(touch.phase.rawValue),\(touching.count),\(touch.identity.hash),\(position.x),\(position.y),\(size.width),\(size.height)", touch: true)
@@ -107,7 +153,15 @@ final class ProbeView: NSView {
         bounds.fill()
         let now = ProcessInfo.processInfo.systemUptime
         let remaining = started.map { max(0, recordSeconds - (now - $0)) }
-        var text = """
+        var text = scrollMode ? """
+        Trackpad Plus · \(Int(recordSeconds))-second scroll check
+
+        Use TWO fingers and do not click. Scroll up and down, lifting between swipes:
+          1. very slow, careful scrolls for a few seconds
+          2. ordinary scrolls at a normal pace
+          3. quick flicks
+
+        """ : """
         Trackpad Plus · \(Int(recordSeconds))-second check
 
         Use ONE finger and do not click. Move the pointer around this screen:
@@ -116,8 +170,9 @@ final class ProbeView: NSView {
           3. quick flicks back and forth
 
         """
-        text += remaining.map { String(format: "Recording… %.0f s left", $0) } ?? "Recording starts when the pointer moves."
-        text += "\n\(log.pointerEvents) pointer events · \(log.touchFrames) touch frames"
+        text += remaining.map { String(format: "Recording… %.0f s left", $0) }
+            ?? (scrollMode ? "Recording starts when you scroll." : "Recording starts when the pointer moves.")
+        text += "\n\(log.pointerEvents) \(scrollMode ? "scroll" : "pointer") events · \(log.touchFrames) touch frames"
         let bins = log.speedBins
         text += "\n\nCoverage   slow \(bar(bins[0], 400))   medium \(bar(bins[1], 400))   fast \(bar(bins[2], 150))"
         text += "\n\nEsc stops early."
@@ -138,7 +193,7 @@ final class ProbeView: NSView {
 let output = URL(fileURLWithPath: outputPath)
 let app = NSApplication.shared
 app.setActivationPolicy(.regular)
-NSEvent.isMouseCoalescingEnabled = false  // one row per HID event
+NSEvent.isMouseCoalescingEnabled = coalesce  // default: one row per HID event
 
 guard let screen = NSScreen.screens.first(where: { screen in
     let id = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? 0
@@ -155,7 +210,13 @@ window.contentView = view
 view.allowedTouchTypes = [.indirect]
 view.wantsRestingTouches = true
 let bounds = CGDisplayBounds(displayNumber.uint32Value)
-let header = [
+let header = scrollMode ? [
+    "# trackpad-plus scroll probe 1",
+    "# coalescing,\(coalesce ? 1 : 0)",
+    "# screen_points,\(screen.frame.width),\(screen.frame.height),backing_scale,\(screen.backingScaleFactor)",
+    "# columns S,timestamp,received,phase,momentum_phase,precise,scrolling_dx,scrolling_dy,point_delta_y,fixed_delta_y,line_delta_y,continuous",
+    "# columns T,timestamp,received,touching,identities,centroid_x,centroid_y,device_width_pt,device_height_pt",
+] : [
     "# trackpad-plus probe 2",
     "# screen_points,\(screen.frame.width),\(screen.frame.height),backing_scale,\(screen.backingScaleFactor)",
     "# global_bounds,\(bounds.minX),\(bounds.minY),\(bounds.maxX),\(bounds.maxY)",
@@ -169,7 +230,7 @@ view.finish = {
     done = true
     do {
         try log.write(to: output, header: header)
-        print("Wrote \(output.path): \(log.pointerEvents) pointer events, \(log.touchFrames) touch frames.")
+        print("Wrote \(output.path): \(log.pointerEvents) \(scrollMode ? "scroll" : "pointer") events, \(log.touchFrames) touch frames.")
     } catch {
         FileHandle.standardError.write("Could not write \(output.path): \(error)\n".data(using: .utf8)!)
     }

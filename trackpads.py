@@ -24,7 +24,7 @@ STATE = DIRECTORY / 'settings.json'
 GENERATED = STATE_ROOT / 'omarchy/toggles/hypr/zz-local-touchpads.lua'
 PROFILES = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'trackpad-plus/profiles'
 MACHINE_MODEL = Path('/sys/firmware/devicetree/base/model')
-SCHEMA = 6
+SCHEMA = 7
 BOOLS = {'enabled', 'natural_scroll', 'tap_to_click', 'disable_while_typing', 'clickfinger_behavior'}
 RANGES = {'sensitivity': (-1, 1), 'scroll_factor': (0.001, 10), 'scroll_scale': (0.1, 10)}
 DEFAULT_CURVE = {'precision': 0.3, 'start': 0.8, 'end': 2.8, 'fast': 1.6}
@@ -44,8 +44,9 @@ KNOWN_RESOLUTIONS = {
     ('apple-spi-trackpad', 'Apple MacBook Pro (14-inch, M1 Max, 2021)'): 12312 / 124.8,
 }
 # Settings stored for the editor or conversion; they are never emitted as Hyprland options.
-METADATA = {'curve', 'curve_preset', 'scroll_scale', 'scroll_progressive', 'scroll_curve', 'scroll_curve_preset', 'imported_curve', 'units_per_mm'}
+METADATA = {'curve', 'curve_preset', 'scroll_scale', 'scroll_progressive', 'scroll_curve', 'scroll_curve_preset', 'imported_curve', 'imported_scroll', 'units_per_mm'}
 IMPORTED_KEYS = {'name', 'file', 'sha256', 'tracking_speed', 'mm_per_point', 'px_per_point', 'devices'}
+IMPORTED_SCROLL_KEYS = {'name', 'file', 'sha256', 'scroll_speed', 'px_per_mm', 'devices'}
 PROFILE_FILE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._ ,+-]{0,123}\.json')
 MAX_PROFILES = 32
 
@@ -247,23 +248,47 @@ def validate_imported(value):
     pointer_profiles.number(value['tracking_speed'], 0, 3)
     pointer_profiles.number(value['mm_per_point'], 0.01, 10)
     pointer_profiles.number(value['px_per_point'], 0.01, 100)
-    devices = value['devices']
+    validate_converted_devices(value['devices'], 'pointer')
+    return value
+
+
+def validate_converted_devices(devices, kind):
     if not isinstance(devices, dict) or not 1 <= len(devices) <= 32:
-        raise ValueError('Invalid imported pointer profile devices')
+        raise ValueError(f'Invalid imported {kind} profile devices')
     for name, device in devices.items():
         validate_name(name)
         if not isinstance(device, dict) or set(device) != {'units_per_mm', 'step', 'points'}:
-            raise ValueError('Invalid imported pointer curve')
+            raise ValueError(f'Invalid imported {kind} curve')
         pointer_profiles.number(device['units_per_mm'], 1, 10000)
         pointer_profiles.number(device['step'], 0.0001, 10000)
         points = device['points']
         if not isinstance(points, list) or not 2 <= len(points) <= 64:
-            raise ValueError('Imported pointer curves need 2 to 64 points')
+            raise ValueError(f'Imported {kind} curves need 2 to 64 points')
         for point in points:
             pointer_profiles.number(point, 0, 10000)
         if points != sorted(points):
-            raise ValueError('Imported pointer curves must not slow down as speed rises')
+            raise ValueError(f'Imported {kind} curves must not slow down as speed rises')
+    return devices
+
+
+def validate_imported_scroll(value):
+    """Apple's scroll curve converted for this group's interfaces: bounded literals only."""
+    if not isinstance(value, dict) or set(value) != IMPORTED_SCROLL_KEYS:
+        raise ValueError('Invalid imported scroll profile')
+    pointer_profiles.text(value['name'], 80)
+    if not isinstance(value['file'], str) or not PROFILE_FILE.fullmatch(value['file']):
+        raise ValueError('Invalid pointer profile file name')
+    if not isinstance(value['sha256'], str) or not re.fullmatch(r'[0-9a-f]{64}', value['sha256']):
+        raise ValueError('Invalid pointer profile digest')
+    pointer_profiles.number(value['scroll_speed'], 0, 3)
+    pointer_profiles.number(value['px_per_mm'], 0.01, 1000)
+    validate_converted_devices(value['devices'], 'scroll')
     return value
+
+
+def imported_scroll_points(device):
+    """The native scroll_points string for one interface of a converted macOS scroll curve."""
+    return f"{device['step']:.4f} " + ' '.join(f'{point:.6f}' for point in device['points'])
 
 
 def validate_units(value):
@@ -279,8 +304,13 @@ def validate_native_settings(settings, calibration=None):
     """Validate pointer and scroll points in the combinations emitted to libinput."""
     if settings.get('accel_profile') != 'custom':
         return
+    # Interfaces without a converted macOS curve keep the saved progressive curve.
     scroll = scroll_profile(settings.get('scroll_curve', DEFAULT_SCROLL_CURVE)) \
         if settings.get('scroll_progressive') else None
+    if imported_scroll_active(settings):
+        # Each interface's scroll points are set independently of its pointer curve.
+        for device in settings['imported_scroll']['devices'].values():
+            validate_native_profile(curve_profile(DEFAULT_CURVE), imported_scroll_points(device))
     if imported_active(settings):
         for device in settings['imported_curve']['devices'].values():
             validate_native_profile(imported_profile(device), scroll)
@@ -311,6 +341,8 @@ def validate_setting(key, value):
             raise ValueError('Unknown curve preset')
     elif key == 'imported_curve':
         validate_imported(value)
+    elif key == 'imported_scroll':
+        validate_imported_scroll(value)
     elif key == 'units_per_mm':
         validate_units(value)
     elif key == 'scroll_progressive':
@@ -319,7 +351,7 @@ def validate_setting(key, value):
     elif key == 'scroll_curve':
         validate_curve(value)
     elif key == 'scroll_curve_preset':
-        if value not in ('mac', 'custom'):
+        if value not in ('mac', 'custom', 'imported'):
             raise ValueError('Unknown scroll curve preset')
     elif key in BOOLS:
         if type(value) is not bool:
@@ -364,6 +396,12 @@ def lua_for(groups):
         for name in group['names']:
             validate_name(name)
             fields = []
+            settings = group['settings']
+            custom_curve = settings.get('accel_profile') == 'custom' and (
+                not imported_active(settings) or name in settings['imported_curve']['devices'])
+            # Scroll points need libinput's custom profile, so only those interfaces get them.
+            macos_scroll = custom_curve and imported_scroll_active(settings) \
+                and name in settings['imported_scroll']['devices']
             for key, value in sorted(group['settings'].items()):
                 validate_setting(key, value)
                 if key in METADATA:
@@ -380,11 +418,14 @@ def lua_for(groups):
                         value = curve_profile(settings.get('curve', DEFAULT_CURVE),
                                               group.get('curve_calibration', {}).get(name))
                 fields.append(f'{key} = {json.dumps(value)}')
-            if group['settings'].get('accel_profile') == 'custom' and (
-                    not imported_active(group['settings'])
-                    or name in group['settings']['imported_curve']['devices']):
+            if custom_curve:
                 scroll = group['settings']
-                points = scroll_profile(scroll.get('scroll_curve', DEFAULT_SCROLL_CURVE)) if scroll.get('scroll_progressive') else IDENTITY_SCROLL
+                if macos_scroll:
+                    points = imported_scroll_points(scroll['imported_scroll']['devices'][name])
+                elif scroll.get('scroll_progressive'):
+                    points = scroll_profile(scroll.get('scroll_curve', DEFAULT_SCROLL_CURVE))
+                else:
+                    points = IDENTITY_SCROLL
                 fields.append('scroll_points = ' + json.dumps(points))
             lines.append('hl.device({ name = ' + json.dumps(name) + ', ' + ', '.join(fields) + ' })')
     return '\n'.join(lines + ['end']) + '\n'
@@ -584,6 +625,36 @@ def import_profile(group, reference, monitor=None):
         'px_per_point': round(scale, 6), 'devices': devices})
 
 
+def import_scroll(group, reference, monitor=None):
+    """Convert a previewed profile's scroll curves for every interface in the group."""
+    raw = read_profile(reference['file'])
+    if pointer_profiles.digest(raw) != reference['sha256']:
+        raise ValueError('The pointer profile changed after it was previewed; choose it again')
+    profile = pointer_profiles.load_profile(raw)
+    if 'scroll' not in profile:
+        raise ValueError('This profile has no scroll curves; export it again with the current exporter')
+    speed = reference.get('scroll_speed', profile['scroll']['speed'])
+    monitor = monitor or panel_monitor()
+    if not monitor.get('physicalWidth'):
+        raise ValueError('The display size is unknown, so scrolling cannot be matched to your finger')
+    px_per_mm = pointer_profiles.panel_px_per_mm(monitor)
+    model = machine_model()
+    devices, missing = {}, []
+    for name in group['names']:
+        units, _ = interface_units(group, name, model)
+        if units is None:
+            missing.append(name)
+            continue
+        result = pointer_profiles.convert_scroll(profile, units, px_per_mm, speed)
+        devices[name] = {'units_per_mm': units, 'step': result['step'], 'points': result['points']}
+    if missing:
+        raise ValueError('Trackpad resolution is unknown for ' + ', '.join(missing)
+                         + '; set its units_per_mm (see tools/macos/README.md)')
+    return validate_imported_scroll({
+        'name': profile['name'], 'file': reference['file'], 'sha256': reference['sha256'],
+        'scroll_speed': speed, 'px_per_mm': round(px_per_mm, 6), 'devices': devices})
+
+
 def list_profiles(group):
     """Profiles in the profiles directory; each must convert for this group's first known interface."""
     model = machine_model()
@@ -607,13 +678,35 @@ def list_profiles(group):
                 pointer_profiles.convert(profile, interfaces[primary]['units_per_mm'],
                                          profile_scale(pointer_profiles.mm_per_point(profile), monitor))
             # The tracking speeds are Apple's notches: the macOS slider's stops.
+            exported = profile['source'].get('exported')
             row.update(name=profile['name'], sha256=pointer_profiles.digest(raw),
+                       exported=exported[:10] if isinstance(exported, str) else '',
                        tracking_speed=profile['tracking_speed'],
                        speeds=[curve['index'] / pointer_profiles.FIXED for curve in profile['curves']])
+            if 'scroll' not in profile:
+                row['scroll_error'] = 'No scroll curves; export it again with the current exporter'
+            else:
+                # Apple's scroll curve indices, plus the Mac's own setting, which lies between
+                # them by default (0.3125), so the slider can always return to it.
+                speeds = {curve['index'] / pointer_profiles.FIXED for curve in profile['scroll']['curves']}
+                row.update(scroll_speed=profile['scroll']['speed'],
+                           scroll_speeds=sorted(speeds | {profile['scroll']['speed']}))
+                try:
+                    if 'error' not in monitor and not monitor.get('physicalWidth'):
+                        raise ValueError('The display size is unknown, so scrolling cannot be matched to your finger')
+                    if primary and 'error' not in monitor:
+                        pointer_profiles.convert_scroll(profile, interfaces[primary]['units_per_mm'],
+                                                        pointer_profiles.panel_px_per_mm(monitor))
+                except ValueError as exc:
+                    row['scroll_error'] = str(exc)[:200]
         except (ValueError, OSError, UnicodeDecodeError) as exc:
             row['error'] = str(exc)[:200]
         rows.append(row)
-    return {'directory': str(PROFILES), 'profiles': rows,
+    try:
+        shown = str(Path('~') / PROFILES.relative_to(Path.home()))
+    except ValueError:
+        shown = str(PROFILES)
+    return {'directory': str(PROFILES), 'display_directory': shown, 'profiles': rows,
             'context': {'interfaces': interfaces, 'monitor': monitor}}
 
 
@@ -704,6 +797,10 @@ def validate_state(state):
             raise ValueError('Imported pointer curves must belong to saved interfaces')
         if 'units_per_mm' in settings and not set(settings['units_per_mm']) <= set(names):
             raise ValueError('Trackpad resolutions must belong to saved interfaces')
+        if (settings.get('scroll_curve_preset') == 'imported') != ('imported_scroll' in settings):
+            raise ValueError('An imported scroll profile needs its converted curve')
+        if 'imported_scroll' in settings and not set(settings['imported_scroll']['devices']) <= set(names):
+            raise ValueError('Imported scroll curves must belong to saved interfaces')
         scale = settings.get('scroll_scale', max(1, settings['scroll_factor']))
         normalized = settings['scroll_factor'] / scale
         if not 0.01 - 1e-9 <= normalized <= 1 + 1e-9:
@@ -719,16 +816,35 @@ def validate_state(state):
                     raise ValueError('Previous imported pointer curves must belong to saved interfaces')
         if 'previous_scroll_feel' in group:
             validate_change('scroll_feel', group['previous_scroll_feel'])
+            previous = group['previous_scroll_feel']
+            if previous['profile'] == 'imported':
+                # Undo restores a converted record; a bare file reference cannot be saved here.
+                validate_imported_scroll(previous['imported'])
+                if not set(previous['imported']['devices']) <= set(names):
+                    raise ValueError('Previous imported scroll curves must belong to saved interfaces')
     return state
 
 
 def validate_change(option, value):
     if option == 'scroll_feel':
-        if not isinstance(value, dict) or set(value) != {'profile', 'curve'}:
+        if not isinstance(value, dict) or set(value) - {'imported'} != {'profile', 'curve'}:
             raise ValueError('Expected a scroll profile and curve')
-        if value['profile'] not in ('mac', 'custom'):
+        if value['profile'] not in ('mac', 'custom', 'imported'):
             raise ValueError('Unknown scroll profile')
         validate_curve(value['curve'])
+        if value['profile'] == 'imported':
+            # A file reference converts again on Apply; a converted record restores exactly.
+            reference = value.get('imported')
+            if isinstance(reference, dict) and set(reference) in ({'file', 'sha256'}, {'file', 'sha256', 'scroll_speed'}):
+                if not isinstance(reference['file'], str) or not PROFILE_FILE.fullmatch(reference['file']) \
+                        or not isinstance(reference['sha256'], str) or not re.fullmatch(r'[0-9a-f]{64}', reference['sha256']):
+                    raise ValueError('Invalid scroll profile reference')
+                if 'scroll_speed' in reference:
+                    pointer_profiles.number(reference['scroll_speed'], 0, 3)
+            else:
+                validate_imported_scroll(reference)
+        elif 'imported' in value:
+            raise ValueError('Only imported scroll profiles can contain imported curves')
         return
     if option not in ('pointer_feel', 'pointer_restore'):
         validate_setting(option, value)
@@ -878,6 +994,11 @@ def imported_active(settings):
     return settings.get('curve_preset') == 'imported' and settings.get('accel_profile') == 'custom'
 
 
+def imported_scroll_active(settings):
+    return (settings.get('scroll_curve_preset') == 'imported' and settings.get('scroll_progressive') is True
+            and settings.get('accel_profile') == 'custom')
+
+
 def snapshot(state, live, monitor=None):
     rows = []
     for key in sorted(state['devices'], key=lambda k: (k != 'apple', k != 'dell', k)):
@@ -887,6 +1008,15 @@ def snapshot(state, live, monitor=None):
         if imported_active(settings):
             group['imported_missing_interfaces'] = [
                 name for name in group['names'] if name not in settings['imported_curve']['devices']]
+        if imported_scroll_active(settings):
+            group['imported_scroll_missing_interfaces'] = [
+                name for name in group['names'] if name not in settings['imported_scroll']['devices']]
+            if monitor:
+                try:
+                    current = pointer_profiles.panel_px_per_mm(monitor)
+                    group['imported_scroll_drift'] = abs(current / settings['imported_scroll']['px_per_mm'] - 1) > 0.01
+                except ValueError:
+                    pass
         if monitor and imported_active(settings):
             # The curve was converted for one Hyprland scale; a new scale needs a fresh Apply.
             imported = settings['imported_curve']
@@ -1033,9 +1163,16 @@ def change(state, key, option, value):
             'profile': settings.get('scroll_curve_preset', 'mac'),
             'curve': copy.deepcopy(settings.get('scroll_curve', DEFAULT_SCROLL_CURVE)),
         }
+        if 'imported_scroll' in settings:
+            group['previous_scroll_feel']['imported'] = copy.deepcopy(settings['imported_scroll'])
         enable_progressive_scroll(group)
+        settings.pop('imported_scroll', None)
+        if value['profile'] == 'imported':
+            imported = value['imported']
+            settings['imported_scroll'] = copy.deepcopy(imported) if 'devices' in imported \
+                else import_scroll(group, imported)
         settings['scroll_curve'] = dict(value['curve'])
-        settings['scroll_curve_preset'] = 'mac' if value['profile'] == 'mac' else 'custom'
+        settings['scroll_curve_preset'] = value['profile'] if value['profile'] in ('mac', 'imported') else 'custom'
     else:
         validate_setting(option, value)
         if option == 'scroll_scale':
@@ -1113,7 +1250,8 @@ def main():
         if command == 'set':
             state = change(state, sys.argv[2], sys.argv[3], value)
         monitor = None
-        if any(imported_active(group['settings']) for group in state['devices'].values()):
+        if any(imported_active(group['settings']) or imported_scroll_active(group['settings'])
+               for group in state['devices'].values()):
             try:
                 monitor = panel_monitor()
             except (ValueError, RuntimeError, subprocess.TimeoutExpired):

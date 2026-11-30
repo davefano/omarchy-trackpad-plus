@@ -33,8 +33,10 @@ FocusScope {
   readonly property bool custom: draft.profile === "custom"
   readonly property bool imported: draft.profile === "imported"
   readonly property var importedRow: imported && draft.imported ? rowFor(draft.imported) : null
-  // Apple's tracking speed notches, as stored in the profile (the macOS slider's stops).
-  readonly property var speeds: importedRow && importedRow.speeds ? importedRow.speeds : []
+  // Apple's tracking or scroll speed notches, as stored in the profile (the macOS slider's stops).
+  readonly property var speeds: !importedRow ? [] : scrollMode ? (importedRow.scroll_speeds || []) : (importedRow.speeds || [])
+  // A profile row this editor can use: scroll mode also needs the profile's scroll curves.
+  function usable(row) { return !row.error && !(scrollMode && row.scroll_error) }
   readonly property bool canApply: (dirty || numberPending) && !busy && (!imported || !!draft.imported)
   readonly property bool dirty: !Curve.same(draft, saved)
   signal applyRequested(var value)
@@ -52,7 +54,7 @@ FocusScope {
   function choose(profile) {
     if (profile === "imported") {
       if (saved.profile === "imported") { draft = Curve.copy(saved); return }
-      var first = profiles.filter(function(row) { return !row.error })[0]
+      var first = profiles.filter(usable)[0]
       draft = { profile: profile, curve: Curve.copy(draft.curve), imported: first ? reference(first) : null }
       return
     }
@@ -60,7 +62,10 @@ FocusScope {
     draft = { profile: profile, curve: profile === "mac" ? preset : Curve.copy(draft.curve) }
   }
   function reference(row, speed) {
-    return { file: row.file, sha256: row.sha256, name: row.name, tracking_speed: speed === undefined ? row.tracking_speed : speed }
+    var value = { file: row.file, sha256: row.sha256, name: row.name }
+    if (scrollMode) value.scroll_speed = speed === undefined ? row.scroll_speed : speed
+    else value.tracking_speed = speed === undefined ? row.tracking_speed : speed
+    return value
   }
   function rowFor(imported) {
     for (var i = 0; i < profiles.length; i++)
@@ -69,7 +74,7 @@ FocusScope {
   }
   // Choosing the applied file keeps its saved curve; Re-apply converts it for a new display.
   function chooseFile(row) {
-    if (row.error) return
+    if (!usable(row)) return
     var current = saved.profile === "imported" && saved.imported && saved.imported.file === row.file
       && saved.imported.sha256 === row.sha256
     draft = current ? Curve.copy(saved) : { profile: "imported", curve: Curve.copy(draft.curve), imported: reference(row) }
@@ -84,7 +89,7 @@ FocusScope {
   function reapply() {
     var row = saved.imported ? rowFor(saved.imported) : null
     if (!row || busy) return
-    draft = { profile: "imported", curve: Curve.copy(saved.curve), imported: reference(row, saved.imported.tracking_speed) }
+    draft = { profile: "imported", curve: Curve.copy(saved.curve), imported: reference(row, Curve.importedSpeed(saved.imported)) }
     applyRequested(Curve.copy(draft))
   }
   function adjust(handle, value, precise) {
@@ -238,13 +243,13 @@ FocusScope {
       spacing: 5 * editor.uiScale
       Repeater {
         model: editor.scrollMode
-          ? [{ id: "mac", name: "Mac-inspired" }, { id: "custom", name: "Custom" }]
+          ? [{ id: "mac", name: "Mac-inspired" }, { id: "imported", name: "macOS" }, { id: "custom", name: "Custom" }]
           : [{ id: "adaptive", name: "System" }, { id: "mac", name: "Mac-inspired" }, { id: "flat", name: "Flat" }, { id: "imported", name: "macOS" }, { id: "custom", name: "Custom" }]
         Action {
           required property var modelData
           objectName: "profileChoice-" + modelData.id
           width: editor.scrollMode
-            ? (contents.width - 5 * editor.uiScale) * (modelData.id === "mac" ? 1.4 : 1) / 2.4
+            ? (contents.width - 10 * editor.uiScale) * (modelData.id === "mac" ? 1.4 : 1) / 3.4
             : (contents.width - 20 * editor.uiScale) * (modelData.id === "mac" ? 1.4 : 1) / 5.4
           text: modelData.name
           selected: editor.draft.profile === modelData.id
@@ -406,10 +411,33 @@ FocusScope {
       spacing: 8 * editor.uiScale
       visible: editor.imported
       Label {
+        objectName: "importedScrollSummary"
+        visible: editor.scrollMode
+        width: parent.width
+        text: "Uses the scroll curve in the selected macOS profile. At Scroll Speed 1.00, slow swipes move content about as far as your fingers do on this display; faster swipes accelerate as on macOS."
+        opacity: 0.8
+        font.pixelSize: 11 * editor.uiScale
+      }
+      Label {
+        objectName: "profilesHeading"
+        width: parent.width
+        // Profiles are files the user exported and copied here, not built-in presets.
+        text: "Imported profiles · " + (editor.profilesDirectory || "~/.config/trackpad-plus/profiles")
+        opacity: 0.65
+        elide: Text.ElideMiddle
+        wrapMode: Text.NoWrap
+        font.pixelSize: 11 * editor.uiScale
+      }
+      Label {
         objectName: "importedIncomplete"
         visible: editor.saved.profile === "imported" && editor.missingInterfaces.length > 0
         width: parent.width
-        text: "No converted curve for: " + editor.missingInterfaces.join(", ")
+        text: editor.scrollMode
+          ? "No converted scroll curve for: " + editor.missingInterfaces.join(", ")
+            + ". These interfaces keep their previous scroll curve until Re-apply. "
+            + "Provide their sensor resolution (see the profile setup instructions), then reapply the profile."
+            + (!editor.saved.imported || !editor.rowFor(editor.saved.imported) ? " Restore the source profile file first." : "")
+          : "No converted curve for: " + editor.missingInterfaces.join(", ")
           + ". These interfaces keep native tracking and scrolling; progressive scrolling waits for Re-apply. "
           + "Provide their sensor resolution (see the profile setup instructions), then reapply the profile."
           + (!editor.saved.imported || !editor.rowFor(editor.saved.imported) ? " Restore the source profile file first." : "")
@@ -443,8 +471,7 @@ FocusScope {
         objectName: "profilesEmpty"
         visible: editor.profiles.length === 0 && editor.profilesStatus === ""
         width: parent.width
-        text: "No macOS profiles yet. On your Mac, run python3 tools/macos/export-profile.py, then copy the .json file to "
-          + (editor.profilesDirectory || "~/.config/trackpad-plus/profiles") + "."
+        text: "No macOS profiles yet. On your Mac, run python3 tools/macos/export-profile.py, then copy the .json file into this folder."
         font.pixelSize: 11 * editor.uiScale
         opacity: 0.8
       }
@@ -455,10 +482,14 @@ FocusScope {
           required property int index
           objectName: "profileRow" + index
           width: parent.width
-          enabled: !modelData.error
+          enabled: editor.usable(modelData)
           selected: !!editor.draft.imported && editor.draft.imported.file === modelData.file
             && editor.draft.imported.sha256 === modelData.sha256
-          text: modelData.error ? modelData.file + " · " + modelData.error : modelData.name
+          // Show the file (and export date) so each choice reads as a file in the folder above.
+          // An unusable row leads with its file and reason, so the reason is not elided away.
+          text: modelData.error ? modelData.file + " · " + modelData.error
+            : editor.scrollMode && modelData.scroll_error ? modelData.file + " · " + modelData.scroll_error
+            : modelData.name + " · " + modelData.file + (modelData.exported ? " · " + modelData.exported : "")
           onClicked: editor.chooseFile(modelData)
         }
       }
@@ -466,7 +497,7 @@ FocusScope {
         visible: editor.speeds.length > 1
         width: parent.width
         spacing: 2 * editor.uiScale
-        Label { text: "Tracking speed"; opacity: 0.7; font.pixelSize: 11 * editor.uiScale }
+        Label { text: editor.scrollMode ? "Scroll speed" : "Tracking speed"; opacity: 0.7; font.pixelSize: 11 * editor.uiScale }
         Slider {
           objectName: "trackingSpeed"
           width: parent.width
@@ -476,13 +507,13 @@ FocusScope {
           snapMode: Slider.SnapAlways
           // The slider moves between notches; the nearest one shows the draft's speed.
           value: {
-            var speed = editor.draft.imported ? editor.draft.imported.tracking_speed : 0
+            var speed = editor.draft.imported ? Curve.importedSpeed(editor.draft.imported) : 0
             var best = 0
             for (var i = 1; i < editor.speeds.length; i++)
               if (Math.abs(editor.speeds[i] - speed) < Math.abs(editor.speeds[best] - speed)) best = i
             return best
           }
-          Accessible.name: "Tracking speed"
+          Accessible.name: editor.scrollMode ? "Scroll speed" : "Tracking speed"
           onMoved: editor.setTrackingSpeed(editor.speeds[Math.round(value)])
         }
         Item {

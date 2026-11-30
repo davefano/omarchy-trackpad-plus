@@ -40,6 +40,8 @@ Panel {
   property var previousFeels: ({})
   property bool pointerDrift: false
   property var pointerMissingInterfaces: []
+  property bool scrollDrift: false
+  property var scrollMissingInterfaces: []
   // macOS profiles found for the selected trackpad, read when the editor opens.
   property var pointerProfiles: ({ loading: false, error: "", directory: "", profiles: [] })
   property int profilesRequest: 0
@@ -150,6 +152,8 @@ Panel {
     previousFeels = previous
     scrollProgressive = v.scroll_progressive === true
     scrollFeel = Curve.fromScrollSettings(v)
+    scrollDrift = !!row.imported_scroll_drift
+    scrollMissingInterfaces = row.imported_scroll_missing_interfaces || []
     var previousScroll = Curve.copy(previousScrollFeels)
     if (row.previous_scroll_feel) previousScroll[selectedDevice] = row.previous_scroll_feel
     else delete previousScroll[selectedDevice]
@@ -194,7 +198,8 @@ Panel {
       pointerStatePending = true
     settingsError = ""
     actionError = ""
-    queue.push({ device: selectedDevice, option: option, value: option === "pointer_feel" ? Curve.request(value) : value })
+    queue.push({ device: selectedDevice, option: option, value: option === "pointer_feel" ? Curve.request(value)
+      : option === "scroll_feel" ? Curve.scrollRequest(value) : value })
     pendingActions = queue
     // Keep the local snapshot consistent while queued writes finish.
     for (var i = 0; i < devices.length; i++) {
@@ -215,7 +220,10 @@ Panel {
           devices[i].previous_scroll_feel = Curve.fromScrollSettings(settings)
           settings.scroll_progressive = true
           settings.scroll_curve = Curve.copy(value.curve)
-          settings.scroll_curve_preset = value.profile === "mac" ? "mac" : "custom"
+          settings.scroll_curve_preset = value.profile === "mac" || value.profile === "imported" ? value.profile : "custom"
+          if (value.profile === "imported") settings.imported_scroll = Curve.copy(value.imported)
+          else delete settings.imported_scroll
+          devices[i].imported_scroll_drift = false
           if (settings.accel_profile !== "custom") {
             settings.accel_profile = "custom"
             settings.curve = Curve.presetForScale(settings.scroll_scale || Math.max(1, settings.scroll_factor))
@@ -495,7 +503,7 @@ Panel {
   }
 
   function receiveProfiles(raw, request) {
-    if (request !== profilesRequest || pointerProfiles.device !== selectedDevice || curveKind !== "pointer" || !editingCurve) return
+    if (request !== profilesRequest || pointerProfiles.device !== selectedDevice || !editingCurve) return
     var data
     try { data = JSON.parse(raw) } catch (e) { data = { error: "Could not read pointer profiles" } }
     if (data.error || pointerProfiles.device !== selectedDevice) {
@@ -504,13 +512,13 @@ Panel {
     }
     var monitor = data.context && data.context.monitor || {}
     pointerProfiles = { loading: false, error: monitor.error ? "Display size unavailable: " + monitor.error : "",
-      directory: data.directory || "", profiles: data.profiles || [], device: pointerProfiles.device }
+      directory: data.display_directory || data.directory || "", profiles: data.profiles || [], device: pointerProfiles.device }
   }
 
   function finishProfiles(code, request) {
     if (request === profilesRequest && pointerProfiles.loading)
       pointerProfiles = { loading: false, error: "Could not read pointer profiles", directory: "", profiles: [], device: pointerProfiles.device }
-    if (profilesPending && editingCurve && curveKind === "pointer") refreshProfiles()
+    if (profilesPending && editingCurve) refreshProfiles()
   }
 
   function openScrollEditor() {
@@ -519,6 +527,7 @@ Panel {
     curveKind = "scroll"
     editingCurve = true
     curveEditor.begin()
+    refreshProfiles()
   }
 
   function toggleProgressiveScroll() {
@@ -847,8 +856,8 @@ Panel {
             busy: actionProc.running || root.pendingActions.length > 0 || root.pointerStatePending
             settingsError: root.settingsError
             canRestore: root.curveKind === "scroll" ? !!root.previousScrollFeels[root.selectedDevice] : !!root.previousFeels[root.selectedDevice]
-            drift: root.curveKind === "pointer" && root.pointerDrift
-            missingInterfaces: root.curveKind === "pointer" ? root.pointerMissingInterfaces : []
+            drift: root.curveKind === "pointer" ? root.pointerDrift : root.scrollDrift
+            missingInterfaces: root.curveKind === "pointer" ? root.pointerMissingInterfaces : root.scrollMissingInterfaces
             profiles: root.pointerProfiles.device === root.selectedDevice ? root.pointerProfiles.profiles : []
             profilesDirectory: root.pointerProfiles.directory
             profilesStatus: root.pointerProfiles.loading ? "Looking for macOS profiles…" : root.pointerProfiles.error
@@ -1486,7 +1495,16 @@ Panel {
                 font.pixelSize: Style.font.body
               }
               Text {
-                text: ({ mac: "Mac-inspired", custom: "Custom" })[root.scrollFeel.profile] + " · Slow vs flick response"
+                objectName: "scrollFeelSummary"
+                // Profile names come from user files; never interpret them as markup.
+                textFormat: Text.PlainText
+                width: parent.parent.width - Style.space(20)
+                elide: Text.ElideRight
+                text: root.scrollFeel.profile === "imported"
+                  ? Curve.label(root.scrollFeel)
+                    + (root.scrollMissingInterfaces.length ? " · Incomplete import, re-apply"
+                      : root.scrollDrift ? " · Display scale changed, re-apply" : " · Scroll Speed 1.00 tracks your finger")
+                  : ({ mac: "Mac-inspired", custom: "Custom" })[root.scrollFeel.profile] + " · Slow vs flick response"
                 color: Qt.darker(root.bar.foreground, 1.4)
                 font.family: root.bar.fontFamily
                 font.pixelSize: Style.font.caption

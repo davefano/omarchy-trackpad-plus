@@ -68,6 +68,31 @@ def tracking_speed():
     return round(scaling * pp.FIXED) / pp.FIXED
 
 
+def scroll_speed():
+    """The live HIDTrackpadScrollAcceleration (16.16), or None when the Mac does not publish one."""
+    services = [service.get('HIDEventServiceProperties') or {} for service in ioreg('-k', 'HIDEventServiceProperties')]
+    # The trackpad's own setting wins over a generic one any service, such as a mouse, publishes.
+    for key in ('HIDTrackpadScrollAcceleration', 'HIDScrollAcceleration'):
+        for properties in services:
+            if isinstance(properties.get(key), int):
+                return properties[key] / pp.FIXED
+    return None
+
+
+def scroll_curves(device):
+    """Apple's trackpad scroll curves, as IOHIDPointerScrollFilter sets them up, or None."""
+    curves = device.get('HIDScrollAccelCurves')
+    resolution = device.get('HIDScrollResolutionY', device.get('HIDScrollResolution'))
+    speed = scroll_speed()
+    if not curves or not isinstance(resolution, int) or resolution <= 0 or speed is None or speed < 0:
+        return None
+    rate = device.get('HIDScrollReportRate')
+    return {'curves': [{key: int(curve.get(field, 0)) for key, field in CURVE_KEYS.items()} for curve in curves],
+            'speed': speed, 'resolution_dpi': resolution / pp.FIXED,
+            # setupScrollAcceleration defaults the rate to FRAME_RATE when the device sets none.
+            'rate_hz': rate / pp.FIXED if isinstance(rate, int) and rate else pp.FRAME_RATE}
+
+
 def builtin_display():
     screens = json.loads(run('osascript', '-l', 'JavaScript', '-e', DISPLAY_SCRIPT))
     screen = next((s for s in screens if s['builtin']), None)
@@ -93,8 +118,9 @@ def export(device):
     rate = device['HIDPointerReportRate']
     version = run('sw_vers', '-productVersion').decode().strip()
     build = run('sw_vers', '-buildVersion').decode().strip()
+    scroll = scroll_curves(device)
     profile = {
-        'format': pp.FORMAT, 'version': 1, 'kind': 'apple-parametric', 'name': name[:80],
+        'format': pp.FORMAT, 'version': 2 if scroll else 1, 'kind': 'apple-parametric', 'name': name[:80],
         'tracking_speed': speed,
         # Keep the device's order: IOHIDFamily walks the array as stored.
         'curves': [{key: int(curve.get(field, 0)) for key, field in CURVE_KEYS.items()}
@@ -105,8 +131,10 @@ def export(device):
         'source': {'os': f'macOS {version} ({build})', 'model': hardware.get('machine_model', ''),
                    'device': device.get('Product', 'Trackpad'), 'transport': device.get('Transport', ''),
                    'exported': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
-                   'exporter': 1},
+                   'exporter': 2},
     }
+    if scroll:
+        profile['scroll'] = scroll
     return pp.validate_profile(profile)
 
 
@@ -123,6 +151,26 @@ def preview(profile, units_per_mm, monitor):
     print('Largest difference from macOS by finger speed (mm/s): '
           + ', '.join(f'{band} {error:.1f} %' for band, error in result['error_bands'].items()))
     print(f"\naccel_profile = \"{result['native']}\"")
+    if 'scroll' in profile:
+        preview_scroll(profile, units_per_mm, monitor)
+
+
+def preview_scroll(profile, units_per_mm, monitor):
+    """Apple's scroll curve on the Linux panel, relative to the finger's own travel."""
+    px_per_mm = pp.panel_px_per_mm(monitor)
+    result = pp.convert_scroll(profile, units_per_mm, px_per_mm)
+    gain = pp.scroll_gain(profile)
+    scroll = profile['scroll']
+    tick = scroll.get('event_rate_hz', 2 * profile['driver']['report_rate_hz'])
+    measured = 'measured' if 'event_rate_hz' in scroll else 'assumed: twice the report rate'
+    print(f"\nScrolling at speed {scroll['speed']:g}, {tick:g} Hz tick ({measured})\n")
+    print(' finger mm/s   content per finger mm')
+    for speed in PREVIEW_SPEEDS:
+        print(f'{speed:12g}   {gain(speed):21.2f}×')
+    print(f"\nlibinput: {units_per_mm:g} units/mm, {px_per_mm:.3f} px per finger mm at 1×")
+    print('Largest difference from the model by finger speed (mm/s): '
+          + ', '.join(f'{band} {error:.1f} %' for band, error in result['error_bands'].items()))
+    print(f"\nscroll_points = \"{result['native']}\"")
 
 
 def read_probe(path):
@@ -198,6 +246,157 @@ def check_probe(profile, bounds, rows, touches):
             'touch_counts_per_inch': touch_cpi}
 
 
+SCROLL_BANDS = [(5, 15), (15, 30), (30, 60), (60, 120), (120, 250), (250, 600)]  # finger mm/s
+GATED_SCROLL_SPEED = 250  # mm/s; above it Apple's 9-event running average lags short flicks
+MIN_SCROLL_SEGMENTS = 20  # segments a band needs before it counts toward the gate
+SCROLL_TOLERANCE = 0.10   # per band, relative to the bands' common level
+
+
+def read_scroll_probe(path):
+    """In-contact scroll events and two-finger centroids from probe.swift --scroll.
+
+    Scroll rows keep the CGEvent point delta, which apps receive and macOS rounds up to a whole
+    point per tick, and the fixed-point delta in lines (×10 for points), which carries
+    IOHIDScrollAccelerator's output without that rounding.
+    """
+    scrolls, touches = [], []
+    for line in path.read_text().splitlines():
+        fields = line.split(',')
+        if fields[0] == 'S':
+            # NSEvent.Phase began (1) or changed (4), with no momentum: fingers are on the pad.
+            if int(fields[3]) in (1, 4) and int(fields[4]) == 0 and int(fields[5]):
+                scrolls.append((float(fields[1]), float(fields[8]), float(fields[9])))
+        elif fields[0] == 'T' and int(fields[3]) == 2:
+            touches.append((float(fields[1]), fields[4], float(fields[6]), float(fields[8])))
+    if len(scrolls) < 200 or len(touches) < 200:
+        raise SystemExit(f'{path} has too few two-finger scroll events; record again for the full 30 seconds.')
+    return scrolls, touches
+
+
+def finger_position(touches, t):
+    """(centroid height in mm, touch set) at time t, within one unchanged two-finger touch set."""
+    low, high = 0, len(touches) - 1
+    while low < high:  # first frame at or after t
+        middle = (low + high) // 2
+        if touches[middle][0] < t:
+            low = middle + 1
+        else:
+            high = middle
+    if low == 0 or touches[low][0] < t:
+        return None
+    a, b = touches[low - 1], touches[low]
+    if a[1] != b[1] or not 0 < b[0] - a[0] <= 0.03:
+        return None
+    y = a[2] + (b[2] - a[2]) * (t - a[0]) / (b[0] - a[0])
+    return y * b[3] / 72 * 25.4, b[1]  # normalised height × trackpad height in points → mm
+
+
+def scroll_segments(scrolls, touches):
+    """(finger mm/s, accelerated points/s) between consecutive nonzero fixed-point deltas.
+
+    Apple accumulates small fixed-point deltas until they are worth sending, so each nonzero
+    one covers the finger travel since the previous nonzero one.
+    """
+    moving = [row for row in scrolls if row[2]]
+    segments = []
+    for a, b in zip(moving, moving[1:]):
+        seconds = b[0] - a[0]
+        if not 0 < seconds <= 0.2 or (a[2] > 0) != (b[2] > 0):
+            continue
+        start, end = finger_position(touches, a[0]), finger_position(touches, b[0])
+        if start is None or end is None or start[1] != end[1] or start[0] == end[0]:
+            continue  # both ends must lie in one stroke
+        segments.append((abs(end[0] - start[0]) / seconds, 10 * abs(b[2]) / seconds))
+    return segments
+
+
+def slow_app_points_per_mm(scrolls, touches):
+    """Median point deltas per finger mm over seven-event stretches at 5–15 mm/s, within one stroke."""
+    ratios = []
+    for k in range(len(scrolls) - 6):
+        a, b = scrolls[k], scrolls[k + 6]
+        seconds = b[0] - a[0]
+        if not 0 < seconds <= 0.2:
+            continue
+        start, end = finger_position(touches, a[0]), finger_position(touches, b[0])
+        if start is None or end is None or start[1] != end[1] or start[0] == end[0]:
+            continue
+        travel = abs(end[0] - start[0])
+        if 5 <= travel / seconds < 15:
+            # Each event's delta covers the time since the previous one: events k+1 … k+6.
+            ratios.append(sum(abs(row[1]) for row in scrolls[k + 1:k + 7]) / travel)
+    ratios.sort()
+    return ratios[len(ratios) // 2] if ratios else None
+
+
+def scroll_fit(profile, segments, scale=1.0):
+    """Per-band medians of measured ÷ (finger speed × the model's relative gain), and their spread."""
+    gain = pp.scroll_gain(profile)
+    bands = []
+    for low, high in SCROLL_BANDS:
+        ratios = sorted(points / (finger * gain(finger * scale)) for finger, points in segments if low <= finger < high)
+        if ratios:
+            bands.append((low, high, len(ratios), ratios[len(ratios) // 2]))
+    trusted = [band for band in bands if band[2] >= MIN_SCROLL_SEGMENTS and band[1] <= GATED_SCROLL_SPEED]
+    if not trusted:
+        return bands, trusted, None, math.inf
+    level = sorted(band[3] for band in trusted)[len(trusted) // 2]
+    return bands, trusted, level, max(abs(band[3] / level - 1) for band in trusted)
+
+
+def check_scroll(profile, scrolls, touches):
+    """Compare in-contact macOS scrolling with the profile's scroll model at the measured tick rate."""
+    if 'scroll' not in profile:
+        raise ValueError('This profile has no scroll curves; export it again with the current exporter')
+    # Touch frames arrive at the multitouch tick that feeds IOHIDScrollAccelerator; scroll
+    # events reach apps at the display rate, carrying one or more ticks each.
+    gaps = sorted(b[0] - a[0] for a, b in zip(touches, touches[1:]) if 0 < b[0] - a[0] < 0.03)
+    if not gaps:
+        raise ValueError('The recording contains no usable touch timing; record again.')
+    tick = round(1 / gaps[len(gaps) // 2], 1)
+    profile = dict(profile, scroll=dict(profile['scroll'], event_rate_hz=tick))
+    segments = scroll_segments(scrolls, touches)
+    bands, trusted, level, worst = scroll_fit(profile, segments)
+    best_scale, best_worst = 1.0, worst
+    for step in range(-40, 41):  # would a different input scale (counts per inch) fit better?
+        scale = 2 ** (step / 20)
+        candidate = scroll_fit(profile, segments, scale)[3]
+        if candidate < best_worst - 1e-9:
+            best_scale, best_worst = scale, candidate
+    display = profile['display']
+    return {'event_rate_hz': tick, 'segments': len(segments), 'bands': bands, 'trusted': trusted,
+            'level': level, 'worst': worst, 'best_scale': best_scale, 'best_worst': best_worst,
+            'slow_points_per_mm': level * pp.scroll_gain(profile)(1) if level else None,
+            # What apps receive: point deltas macOS rounds up to whole points, at slow speed.
+            'slow_app_points_per_mm': slow_app_points_per_mm(scrolls, touches),
+            'display_points_per_mm': display['points_wide'] / display['width_mm']}
+
+
+def report_scroll_check(result):
+    per_mm = result['display_points_per_mm']
+    print(f"Scroll ticks: {result['event_rate_hz']} Hz (touch frames); {result['segments']} accelerated segments.")
+    print('Measured ÷ model (finger mm/s, segments), relative to the gated bands\' level:')
+    for low, high, count, ratio in result['bands']:
+        relative = f"{ratio / result['level']:6.3f}" if result['level'] else '     –'
+        note = '' if count >= MIN_SCROLL_SEGMENTS else '   (too few to judge)'
+        if high > GATED_SCROLL_SPEED:
+            note += '   (not gated: short flicks)'
+        print(f"  {low:4g}–{high:<4g} {count:7d}  {relative}{note}")
+    if result['slow_points_per_mm']:
+        print(f"Slow scrolling, accelerated curve: {result['slow_points_per_mm']:.2f} points per finger mm, "
+              f"{result['slow_points_per_mm'] / per_mm:.2f}× the finger's own travel ({per_mm:.2f} points per mm).")
+    if result['slow_app_points_per_mm']:
+        print(f"Slow scrolling as apps receive it (whole points per tick) at 5–15 mm/s: "
+              f"{result['slow_app_points_per_mm'] / per_mm:.2f}× the finger's travel; Trackpad Plus does not copy this floor.")
+    if result['best_scale'] != 1.0:
+        print(f"An input scale of {result['best_scale']:.3f}× would fit within ±{result['best_worst'] * 100:.1f} %.")
+    passed = len(result['trusted']) >= 3 and result['worst'] <= SCROLL_TOLERANCE
+    print(f"\n{'PASS' if passed else 'FAIL'}: scroll curve within ±{SCROLL_TOLERANCE * 100:g} % "
+          f"(worst band {result['worst'] * 100:.1f} % across {len(result['trusted'])} bands up to "
+          f"{GATED_SCROLL_SPEED} mm/s with ≥{MIN_SCROLL_SEGMENTS} segments).")
+    return passed
+
+
 def report_check(result):
     driver = result['driver']
     print(f"Pointer events: {driver['event_rate_hz']} Hz; counts are "
@@ -233,9 +432,32 @@ def main():
     parser.add_argument('--linux-width', type=int, help='Linux panel width in px (default: profile panel)')
     parser.add_argument('--linux-width-mm', type=float, help='Linux panel width in mm (default: profile panel)')
     parser.add_argument('--check', type=Path, metavar='PROBE_CSV', help='compare a probe.swift recording with --profile')
+    parser.add_argument('--check-scroll', type=Path, metavar='SCROLL_CSV',
+                        help='compare a probe.swift --scroll recording with --profile')
     parser.add_argument('--profile', type=Path, help='profile to check (and update with --write)')
     parser.add_argument('--write', action='store_true', help='store the measured driver constants in --profile')
     args = parser.parse_args()
+
+    if args.check_scroll:
+        if not args.profile:
+            raise SystemExit('--check-scroll needs --profile PROFILE.json')
+        profile = pp.load_profile(args.profile.read_bytes())
+        try:
+            result = check_scroll(profile, *read_scroll_probe(args.check_scroll))
+        except ValueError as error:
+            raise SystemExit(str(error)) from error
+        passed = report_scroll_check(result)
+        if args.write and passed:
+            date = datetime.date.today().isoformat()
+            trusted = result['trusted']
+            profile['scroll'] = dict(profile['scroll'], event_rate_hz=result['event_rate_hz'], verified=(
+                f"scroll probe {date}: curve within ±{result['worst'] * 100:.1f} % at "
+                f"{trusted[0][0]:g}–{trusted[-1][1]:g} mm/s; slow {result['slow_points_per_mm']:.2f} pt/mm"))
+            args.profile.write_text(json.dumps(pp.validate_profile(profile), indent=2, ensure_ascii=False) + '\n')
+            print(f'Updated {args.profile}.')
+        elif args.write:
+            raise SystemExit('Not updating the profile because the check failed.')
+        return
 
     if args.check:
         if not args.profile:
@@ -281,8 +503,10 @@ def main():
     stem = re.sub(r'[^A-Za-z0-9.]+', '-', profile['source']['model'] or 'mac')
     output = args.output or Path(f'{stem}.json')
     output.write_text(json.dumps(profile, indent=2, ensure_ascii=False) + '\n')
-    print(f"Wrote {output} — {profile['name']}, {len(profile['curves'])} curves.")
-    print('Copy it to ~/.config/trackpad-plus/profiles/ on Omarchy and choose it under Pointer feel → macOS.')
+    scroll = f", {len(profile['scroll']['curves'])} scroll curves" if 'scroll' in profile else ', no scroll curves'
+    print(f"Wrote {output} — {profile['name']}, {len(profile['curves'])} curves{scroll}.")
+    where = 'Pointer feel → macOS and Scroll acceleration → macOS' if 'scroll' in profile else 'Pointer feel → macOS'
+    print(f'Copy it to ~/.config/trackpad-plus/profiles/ on Omarchy and choose it under {where}.')
 
 
 if __name__ == '__main__':

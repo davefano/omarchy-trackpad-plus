@@ -21,9 +21,20 @@ CURVE_KEYS = ('index', 'linear', 'parabolic', 'cubic', 'quartic', 'tangent_linea
 PROFILE_KEYS = {'format', 'version', 'kind', 'name', 'tracking_speed', 'curves', 'driver', 'display', 'source'}
 DRIVER_KEYS = {'resolution_dpi', 'report_rate_hz', 'event_rate_hz', 'counts_per_inch', 'deltas', 'verified'}
 DISPLAY_KEYS = {'points_wide', 'pixels_wide', 'width_mm'}
+# Version 2 adds the trackpad's scroll curves: HIDScrollAccelCurves, the live
+# HIDTrackpadScrollAcceleration, and the scroll accelerator's resolution and rate.
+SCROLL_KEYS = {'curves', 'speed', 'resolution_dpi', 'rate_hz'}
+SCROLL_MEASURED_KEYS = {'event_rate_hz', 'verified'}  # written by export-profile.py --check-scroll
 DELTA_MODELS = ('ideal', 'integer', 'fractional')
 ERROR_BANDS = ((1.5, 3), (3, 6), (6, 600), (600, 800), (800, 1200))  # finger speed, mm/s
 PLOT_SPEEDS = [1] + list(range(10, 410, 10))  # finger speed, mm/s
+# IOHIDAcceleration.hpp: IOHIDScrollAccelerator's speed estimate.
+SCROLL_MULTIPLIER_A = 0x00000002 / FIXED
+SCROLL_MULTIPLIER_B = 0x000003bb / FIXED
+SCROLL_MULTIPLIER_C = 0x00018041 / FIXED
+SCROLL_EVENT_THRESHOLD_MS = 150.0
+SCROLL_RANGE = 400  # finger mm/s sampled when a curve has no tangent line to extrapolate along
+SCROLL_ERROR_BANDS = ((2, 5), (5, 15), (15, 400), (400, 800))  # finger speed, mm/s
 
 
 def number(value, low, high, integer=False):
@@ -39,16 +50,7 @@ def text(value, limit, empty=False):
     return value
 
 
-def validate_profile(value):
-    if not isinstance(value, dict) or set(value) != PROFILE_KEYS:
-        raise ValueError('Not a Trackpad Plus pointer profile')
-    if value['format'] != FORMAT or type(value['version']) is not int or value['version'] != 1:
-        raise ValueError('Unsupported pointer profile format or version')
-    if value['kind'] != 'apple-parametric':
-        raise ValueError('Unsupported pointer profile kind')
-    text(value['name'], 80)
-    number(value['tracking_speed'], 0, 3)
-    curves = value['curves']
+def validate_curves(curves):
     if not isinstance(curves, list) or not 1 <= len(curves) <= 16:
         raise ValueError('Expected 1 to 16 acceleration curves')
     previous = -1
@@ -65,6 +67,36 @@ def validate_profile(value):
             raise ValueError('Acceleration curve has no gain')
         if curve['tangent_linear'] and curve['tangent_root'] and curve['tangent_root'] <= curve['tangent_linear']:
             raise ValueError('Acceleration curve tangents are out of order')
+    return curves
+
+
+def validate_scroll(value):
+    if not isinstance(value, dict) or not SCROLL_KEYS <= set(value) <= SCROLL_KEYS | SCROLL_MEASURED_KEYS:
+        raise ValueError('Invalid pointer profile scroll curves')
+    validate_curves(value['curves'])
+    number(value['speed'], 0, 3)
+    number(value['resolution_dpi'], 50, 5000)
+    number(value['rate_hz'], 30, 1000)
+    if 'event_rate_hz' in value:
+        number(value['event_rate_hz'], 30, 1000)
+    if 'verified' in value:
+        text(value['verified'], 160, empty=True)
+    return value
+
+
+def validate_profile(value):
+    keys = PROFILE_KEYS | {'scroll'} if isinstance(value, dict) and value.get('version') == 2 else PROFILE_KEYS
+    if not isinstance(value, dict) or set(value) != keys:
+        raise ValueError('Not a Trackpad Plus pointer profile')
+    if value['format'] != FORMAT or type(value['version']) is not int or value['version'] not in (1, 2):
+        raise ValueError('Unsupported pointer profile format or version')
+    if value['kind'] != 'apple-parametric':
+        raise ValueError('Unsupported pointer profile kind')
+    text(value['name'], 80)
+    number(value['tracking_speed'], 0, 3)
+    validate_curves(value['curves'])
+    if 'scroll' in value:
+        validate_scroll(value['scroll'])
     driver = value['driver']
     if not isinstance(driver, dict) or set(driver) != DRIVER_KEYS:
         raise ValueError('Invalid pointer profile driver constants')
@@ -107,10 +139,10 @@ def digest(raw):
     return hashlib.sha256(raw).hexdigest()
 
 
-def apple_parameters(profile):
+def apple_parameters(profile, curves=None, speed=None):
     """Mirror IOHIDParametricAcceleration::CreateWithParameters: linear in every parameter."""
-    rows = [{key: curve[key] / FIXED for key in CURVE_KEYS} for curve in profile['curves']]
-    speed = profile['tracking_speed']
+    rows = [{key: curve[key] / FIXED for key in CURVE_KEYS} for curve in (curves or profile['curves'])]
+    speed = profile['tracking_speed'] if speed is None else speed
     current = 0
     for position, row in enumerate(rows):
         if speed >= row['index']:
@@ -288,3 +320,98 @@ def convert(profile, units_per_mm, scale):
     return {'step': step, 'points': points, 'px_per_point': round(scale, 6), 'plot': plot,
             'error_bands': bands,
             'native': f'custom {step:.4f} ' + ' '.join(f'{point:.6f}' for point in points)}
+
+
+def panel_px_per_mm(monitor):
+    """Logical px per millimetre of a Hyprland monitor: the scale for content that tracks a finger."""
+    for key in ('width', 'scale', 'physicalWidth'):
+        number(monitor.get(key), 1e-6, 1e6)
+    return monitor['width'] / monitor['scale'] / monitor['physicalWidth']
+
+
+def scroll_speed_of_x(profile):
+    """Finger mm/s per unit of the curve's input x, for steady scrolling.
+
+    IOHIDScrollAccelerator::accelerate estimates speed from the mean scroll delta and the mean
+    event gap t (ms, × rate/67, clamped to 1–150): (A·t² − B·t + C) · |Δ| · rate/67, and the
+    curve receives that speed × rate/resolution (IOHIDParametricAcceleration::multiplier).
+    Assumed: deltas count `resolution_dpi` per inch of finger travel, so resolution cancels.
+    Scroll deltas arrive at the multitouch tick a scroll probe measured (`event_rate_hz`); macOS
+    does not publish it, so without a probe it is taken as twice HIDPointerReportRate, which a
+    MacBook Pro 14" (M1 Pro) measured: 239 Hz against a 120 Hz report rate.
+    """
+    scroll = profile['scroll']
+    rate_multiplier = scroll['rate_hz'] / FRAME_RATE
+    event_rate = scroll.get('event_rate_hz', 2 * profile['driver']['report_rate_hz'])
+    gap = min(max(1000 / event_rate * rate_multiplier, 1), SCROLL_EVENT_THRESHOLD_MS)
+    estimate = (SCROLL_MULTIPLIER_A * gap * gap - SCROLL_MULTIPLIER_B * gap + SCROLL_MULTIPLIER_C) * rate_multiplier
+    return 25.4 * event_rate / (estimate * scroll['rate_hz'])
+
+
+def scroll_gain(profile, speed=None):
+    """Apple's scroll multiplier for a steady finger speed in mm/s, relative to its slowest curve.
+
+    Each event is scaled by f(x)/velocity. Apple's scroll units have no published physical
+    scale, so gains are kept relative to the slow-speed slope of the profile's first curve
+    (speed 0, linear 1.0 on a MacBook Pro 14"). Speed 0 then tracks the finger exactly, every
+    other speed keeps Apple's relative change, and the result never depends on which speed the
+    Mac happened to use when the profile was exported.
+    """
+    scroll = profile['scroll']
+    anchor = scroll['curves'][0]['linear'] / FIXED
+    if anchor <= 0:
+        raise ValueError('This scroll curve has no slow-speed slope to anchor to the finger')
+    f = apple_function(apple_parameters(profile, scroll['curves'], scroll['speed'] if speed is None else speed))
+    per_x = scroll_speed_of_x(profile)
+
+    def gain(finger_mm_s):
+        x = max(finger_mm_s / per_x, MINIMUM_VELOCITY)
+        return f(x) / (anchor * x)
+    return gain
+
+
+def convert_scroll(profile, units_per_mm, px_per_mm, speed=None):
+    """Sample Apple's scroll curve as libinput scroll_points for one trackpad interface.
+
+    libinput's input is raw trackpad units per ms and its output is scroll px per ms, which
+    Hyprland passes on unscaled when scroll_factor is 1. Slow scrolling moves content as far
+    as the finger travels on this panel; faster swipes add Apple's acceleration.
+    """
+    if 'scroll' not in profile:
+        raise ValueError('This profile has no scroll curves; export it again with the current exporter')
+    number(units_per_mm, 1, 10000)
+    number(px_per_mm, 0.01, 1000)
+    gain = scroll_gain(profile, speed)
+
+    def output(units_per_ms):
+        finger = units_per_ms * 1000 / units_per_mm
+        return units_per_ms / units_per_mm * px_per_mm * gain(finger) if finger > 0 else 0.0
+
+    parameters = apple_parameters(profile, profile['scroll']['curves'],
+                                  profile['scroll']['speed'] if speed is None else speed)
+    if parameters['tangent_linear']:
+        # As for the pointer: the last two points sit on Apple's tangent line, so libinput's
+        # linear extrapolation stays exact up to the square-root knee.
+        linear_from = parameters['tangent_linear'] * scroll_speed_of_x(profile) * units_per_mm / 1000
+        step = math.ceil(linear_from / (NPOINTS - 2) * 10000) / 10000
+    else:
+        step = math.ceil(SCROLL_RANGE * units_per_mm / 1000 / (NPOINTS - 1) * 10000) / 10000
+    points = [round(output(index * step), 6) for index in range(NPOINTS)]
+    if not 0 < step <= LIBINPUT_LIMIT or points[-1] > LIBINPUT_LIMIT:
+        raise ValueError('This scroll curve does not fit libinput’s custom acceleration range')
+    if points != sorted(points):
+        raise ValueError('This scroll curve slows down as finger speed rises')
+    bands = {}
+    for low, high in SCROLL_ERROR_BANDS:
+        worst = 0.0
+        finger = low
+        while finger <= high:
+            units = finger * units_per_mm / 1000
+            worst = max(worst, abs(interpolate(step, points, units) / output(units) - 1) * 100)
+            finger *= 1.02
+        bands[f'{low:g}-{high:g}'] = round(worst, 2)
+    plot = [[finger, round(interpolate(step, points, finger * units_per_mm / 1000)
+                           / (finger * units_per_mm / 1000 / units_per_mm * px_per_mm), 4)]
+            for finger in PLOT_SPEEDS]
+    return {'step': step, 'points': points, 'px_per_mm': round(px_per_mm, 6), 'plot': plot,
+            'error_bands': bands, 'native': f'{step:.4f} ' + ' '.join(f'{point:.6f}' for point in points)}

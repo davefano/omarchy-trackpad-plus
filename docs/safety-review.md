@@ -180,4 +180,33 @@ system commands (`ioreg`, `defaults`, `system_profiler`, `sw_vers`, and an
 `osascript` display query) with a 30-second deadline and stores no serial numbers,
 user names or other identifiers. The optional check uses AppKit's public touch API.
 
+## Addendum: macOS scroll profiles (2026-11-30)
+
+Version 2 profiles add a `scroll` section and pass the same untrusted-data path as
+version 1: private-file checks, the 64 KiB limit, and a strict schema. The section has an
+exact required key set plus two optional keys written only by the scroll check
+(`event_rate_hz`, `verified`), and bounded finite numbers. Version 1 profiles stay
+valid and simply offer no macOS scrolling. Scroll Apply names its file by SHA-256 like
+the pointer. Only the converted, natively validated `<step> <points>` literal (at
+most 64 non-decreasing points) reaches the generated Lua as `scroll_points`, and only
+for interfaces with a converted curve; others keep their saved scroll curve.
+`scroll_factor` stays the user's Scroll Speed. Undo restores the stored converted
+record, which is revalidated, without reading the file again. Profile names in the
+scroll summary and profile rows render as plain text and are elided.
+
+The exporter reads the scroll curves and the live `HIDTrackpadScrollAcceleration`
+with the same read-only `ioreg` call as before and adds no identifiers. `probe.swift
+--scroll` uses AppKit's public scroll and touch events only (no MultitouchSupport),
+records into the CSV the user names, and sends nothing anywhere. `--check-scroll`
+reads that CSV and writes the profile only after a pass and only with `--write`.
+
+Limits: Apple does not publish a physical scale for scroll deltas, so slow scrolling
+is anchored to the finger at speed 0. The multitouch tick is assumed to be twice the
+pointer report rate unless a scroll check measured it. macOS's whole-point rounding
+at slow speed is deliberately not reproduced. Momentum and Chromium/Electron scaling
+remain per application. Tested with Hyprland 0.56.2 and libinput 1.32.0 on Omarchy
+(Dell XPS 13, Goodix touchpad, 31 units/mm), against two scroll recordings from a
+MacBook Pro 14" (M1 Pro, macOS 27.2.1): one passes the ±10 % gate at 7.3 %, and the
+other misses it at 14.2 % in a single band.
+
 Original Git history and both MIT copyright notices remain intact.

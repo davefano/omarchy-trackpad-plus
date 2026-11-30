@@ -20,6 +20,23 @@ MACBOOK_CURVES = [(0, 65536, 0, 0, 484966, 1376256), (8192, 64881, 32768, 5243, 
 PANEL = {'width': 3024, 'scale': 2, 'physicalWidth': 301.2}
 
 
+# HIDScrollAccelCurves from a MacBookPro18,3 (macOS 27.2.1): index, linear, parabolic,
+# tangent_linear, tangent_root, 16.16 fixed point. The live HIDTrackpadScrollAcceleration was 0.3125.
+MACBOOK_SCROLL_CURVES = [(0, 65536, 0, 393216, 786432), (8192, 62259, 39322, 406323, 786432),
+                         (32768, 58982, 58982, 419430, 786432), (45056, 55706, 78643, 432538, 786432),
+                         (57344, 52429, 91750, 445645, 786432), (65536, 49152, 104858, 458752, 786432),
+                         (98304, 45875, 117965, 471859, 786432), (131072, 42598, 131072, 484966, 786432),
+                         (163840, 39322, 144179, 498074, 786432), (196608, 36045, 157286, 511181, 786432)]
+
+
+def scroll(**changes):
+    value = {'curves': [dict(zip(('index', 'linear', 'parabolic', 'tangent_linear', 'tangent_root'), row),
+                             cubic=0, quartic=0) for row in MACBOOK_SCROLL_CURVES],
+             'speed': 0.3125, 'resolution_dpi': 400, 'rate_hz': 67}
+    value.update(changes)
+    return value
+
+
 def profile(**changes):
     value = {
         'format': p.FORMAT, 'version': 1, 'kind': 'apple-parametric',
@@ -225,6 +242,81 @@ class ConversionTests(unittest.TestCase):
             p.px_per_point(p.mm_per_point(profile()), {'width': 3024, 'scale': 2})
 
 
+class ScrollCurveTests(unittest.TestCase):
+    def setUp(self):
+        self.profile = p.validate_profile(profile(version=2, scroll=scroll()))
+
+    def test_slow_scrolling_is_relative_to_the_slowest_curve(self):
+        # Speed 0.3125 interpolates the 0.125 and 0.5 curves; their slope is 0.925 of speed 0's.
+        linear = (62259 + 58982) / 2 / 65536
+        self.assertAlmostEqual(p.scroll_gain(self.profile)(0.01), linear, places=3)
+        self.assertAlmostEqual(p.scroll_gain(self.profile, 0)(0.01), 1, places=9)
+
+    def test_gain_follows_apples_scroll_accelerator(self):
+        # Speed 0.3125 interpolates the 0.125 and 0.5 curves; unmeasured ticks run at twice the
+        # 120 Hz report rate; 400 counts/inch.
+        linear, parabolic = (62259 + 58982) / 2 / 65536, (39322 + 58982) / 2 / 65536
+        gap = 1000 / 240
+        estimate = 2 / 65536 * gap * gap - 0x3bb / 65536 * gap + 0x18041 / 65536
+        x = estimate * 400 * 100 / 25.4 / 240 * 67 / 400
+        expected = (linear * x + (parabolic * x) ** 2) / x  # relative to speed 0's slope, 1.0
+        self.assertAlmostEqual(p.scroll_gain(self.profile)(100), expected, places=9)
+
+    def test_scroll_speed_selects_a_curve(self):
+        calm, brisk = p.scroll_gain(self.profile, 0), p.scroll_gain(self.profile, 1)
+        self.assertAlmostEqual(calm(100), 1, places=9)  # Speed 0 has no parabolic gain.
+        self.assertGreater(brisk(100), p.scroll_gain(self.profile)(100))
+
+    def test_conversion_is_monotonic_and_close_to_apple(self):
+        result = p.convert_scroll(self.profile, 31, 2.2069)
+        self.assertEqual(len(result['points']), p.NPOINTS)
+        self.assertEqual(result['points'], sorted(result['points']))
+        # The last two points lie on Apple's tangent line, as for the pointer.
+        tangent = (406323 + 419430) / 2 / 65536 * p.scroll_speed_of_x(self.profile) * 31 / 1000
+        self.assertEqual(result['step'], math.ceil(tangent / 62 * 10000) / 10000)
+        self.assertLessEqual(result['error_bands']['2-5'], 5)
+        self.assertLessEqual(result['error_bands']['15-400'], 1)
+        self.assertTrue(result['native'].startswith(f"{result['step']:.4f} "))
+
+    def test_conversion_moves_content_as_far_as_the_finger(self):
+        px_per_mm = 2.2069
+        result = p.convert_scroll(self.profile, 31, px_per_mm)
+        finger = 30  # mm/s
+        units = finger * 31 / 1000
+        content = p.interpolate(result['step'], result['points'], units)  # px per ms
+        expected = finger / 1000 * px_per_mm * p.scroll_gain(self.profile)(finger)
+        self.assertAlmostEqual(content / expected, 1, delta=0.03)
+
+    def test_a_measured_tick_rate_replaces_the_default(self):
+        measured = p.validate_profile(profile(version=2, scroll=scroll(event_rate_hz=240.0)))
+        self.assertEqual(p.scroll_speed_of_x(measured), p.scroll_speed_of_x(self.profile))
+        slower = p.validate_profile(profile(version=2, scroll=scroll(event_rate_hz=120.0)))
+        self.assertLess(p.scroll_speed_of_x(slower), p.scroll_speed_of_x(self.profile))
+
+    def test_curves_do_not_depend_on_the_exported_speed(self):
+        brisk_export = p.validate_profile(profile(version=2, scroll=scroll(speed=1)))
+        self.assertEqual(p.convert_scroll(brisk_export, 31, 2.2, 0.3125)['points'],
+                         p.convert_scroll(self.profile, 31, 2.2)['points'])
+
+    def test_profiles_without_scroll_curves_are_refused(self):
+        with self.assertRaisesRegex(ValueError, 'no scroll curves'):
+            p.convert_scroll(profile(), 31, 2.2)
+
+    def test_scroll_structure_is_exact(self):
+        def rejects(value, message):
+            with self.assertRaisesRegex(ValueError, message):
+                p.validate_profile(profile(version=2, scroll=value))
+        rejects(dict(scroll(), extra=1), 'scroll curves')
+        rejects(scroll(speed=4), 'range')
+        rejects(scroll(rate_hz=0), 'range')
+        rejects(scroll(curves=[]), '1 to 16')
+
+    def test_panel_scale_needs_a_physical_width(self):
+        self.assertAlmostEqual(p.panel_px_per_mm({'width': 2560, 'scale': 2, 'physicalWidth': 290}), 1280 / 290)
+        with self.assertRaisesRegex(ValueError, 'range'):
+            p.panel_px_per_mm({'width': 2560, 'scale': 2, 'physicalWidth': 0})
+
+
 class ValidationTests(unittest.TestCase):
     def rejects(self, value, message=''):
         with self.assertRaisesRegex(ValueError, message):
@@ -240,7 +332,9 @@ class ValidationTests(unittest.TestCase):
         self.rejects(dict(profile(), extra=1), 'Not a')
         self.rejects(profile(format='other'), 'format')
         self.rejects(profile(version=True), 'format')
-        self.rejects(profile(version=2), 'format')
+        self.rejects(profile(version=2), 'Not a')  # Version 2 carries scroll curves.
+        self.rejects(profile(version=3), 'format')
+        self.rejects(profile(scroll=scroll()), 'Not a')  # Version 1 has none.
         self.rejects(profile(kind='sampled'), 'kind')
 
     def test_curves_are_sorted_have_gain_and_ordered_tangents(self):
