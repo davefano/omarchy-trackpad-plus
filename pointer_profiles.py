@@ -24,6 +24,7 @@ DISPLAY_KEYS = {'points_wide', 'pixels_wide', 'width_mm'}
 # Version 2 adds the trackpad's scroll curves: HIDScrollAccelCurves, the live
 # HIDTrackpadScrollAcceleration, and the scroll accelerator's resolution and rate.
 SCROLL_KEYS = {'curves', 'speed', 'resolution_dpi', 'rate_hz'}
+SCROLL_MEASURED_KEYS = {'event_rate_hz', 'verified'}  # written by export-profile.py --check-scroll
 DELTA_MODELS = ('ideal', 'integer', 'fractional')
 ERROR_BANDS = ((1.5, 3), (3, 6), (6, 600), (600, 800), (800, 1200))  # finger speed, mm/s
 PLOT_SPEEDS = [1] + list(range(10, 410, 10))  # finger speed, mm/s
@@ -70,12 +71,16 @@ def validate_curves(curves):
 
 
 def validate_scroll(value):
-    if not isinstance(value, dict) or set(value) != SCROLL_KEYS:
+    if not isinstance(value, dict) or not SCROLL_KEYS <= set(value) <= SCROLL_KEYS | SCROLL_MEASURED_KEYS:
         raise ValueError('Invalid pointer profile scroll curves')
     validate_curves(value['curves'])
     number(value['speed'], 0, 3)
     number(value['resolution_dpi'], 50, 5000)
     number(value['rate_hz'], 30, 1000)
+    if 'event_rate_hz' in value:
+        number(value['event_rate_hz'], 30, 1000)
+    if 'verified' in value:
+        text(value['verified'], 160, empty=True)
     return value
 
 
@@ -330,12 +335,14 @@ def scroll_speed_of_x(profile):
     IOHIDScrollAccelerator::accelerate estimates speed from the mean scroll delta and the mean
     event gap t (ms, × rate/67, clamped to 1–150): (A·t² − B·t + C) · |Δ| · rate/67, and the
     curve receives that speed × rate/resolution (IOHIDParametricAcceleration::multiplier).
-    Assumed: deltas count `resolution_dpi` per inch of finger travel, so resolution cancels,
-    and arrive at the pointer's measured event rate.
+    Assumed: deltas count `resolution_dpi` per inch of finger travel, so resolution cancels.
+    Scroll deltas arrive at the multitouch tick a scroll probe measured (`event_rate_hz`); macOS
+    does not publish it, so without a probe it is taken as twice HIDPointerReportRate, which a
+    MacBook Pro 14" (M1 Pro) measured: 239 Hz against a 120 Hz report rate.
     """
     scroll = profile['scroll']
     rate_multiplier = scroll['rate_hz'] / FRAME_RATE
-    event_rate = profile['driver']['event_rate_hz']
+    event_rate = scroll.get('event_rate_hz', 2 * profile['driver']['report_rate_hz'])
     gap = min(max(1000 / event_rate * rate_multiplier, 1), SCROLL_EVENT_THRESHOLD_MS)
     estimate = (SCROLL_MULTIPLIER_A * gap * gap - SCROLL_MULTIPLIER_B * gap + SCROLL_MULTIPLIER_C) * rate_multiplier
     return 25.4 * event_rate / (estimate * scroll['rate_hz'])

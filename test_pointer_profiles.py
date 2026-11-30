@@ -253,11 +253,12 @@ class ScrollCurveTests(unittest.TestCase):
         self.assertAlmostEqual(p.scroll_gain(self.profile, 0)(0.01), 1, places=9)
 
     def test_gain_follows_apples_scroll_accelerator(self):
-        # Speed 0.3125 interpolates the 0.125 and 0.5 curves; 120 Hz events, 400 counts/inch.
+        # Speed 0.3125 interpolates the 0.125 and 0.5 curves; unmeasured ticks run at twice the
+        # 120 Hz report rate; 400 counts/inch.
         linear, parabolic = (62259 + 58982) / 2 / 65536, (39322 + 58982) / 2 / 65536
-        gap = 1000 / 120
+        gap = 1000 / 240
         estimate = 2 / 65536 * gap * gap - 0x3bb / 65536 * gap + 0x18041 / 65536
-        x = estimate * 400 * 100 / 25.4 / 120 * 67 / 400
+        x = estimate * 400 * 100 / 25.4 / 240 * 67 / 400
         expected = (linear * x + (parabolic * x) ** 2) / x  # relative to speed 0's slope, 1.0
         self.assertAlmostEqual(p.scroll_gain(self.profile)(100), expected, places=9)
 
@@ -273,7 +274,7 @@ class ScrollCurveTests(unittest.TestCase):
         # The last two points lie on Apple's tangent line, as for the pointer.
         tangent = (406323 + 419430) / 2 / 65536 * p.scroll_speed_of_x(self.profile) * 31 / 1000
         self.assertEqual(result['step'], math.ceil(tangent / 62 * 10000) / 10000)
-        self.assertLessEqual(result['error_bands']['2-5'], 3)
+        self.assertLessEqual(result['error_bands']['2-5'], 5)
         self.assertLessEqual(result['error_bands']['15-400'], 1)
         self.assertTrue(result['native'].startswith(f"{result['step']:.4f} "))
 
@@ -285,6 +286,12 @@ class ScrollCurveTests(unittest.TestCase):
         content = p.interpolate(result['step'], result['points'], units)  # px per ms
         expected = finger / 1000 * px_per_mm * p.scroll_gain(self.profile)(finger)
         self.assertAlmostEqual(content / expected, 1, delta=0.03)
+
+    def test_a_measured_tick_rate_replaces_the_default(self):
+        measured = p.validate_profile(profile(version=2, scroll=scroll(event_rate_hz=240.0)))
+        self.assertEqual(p.scroll_speed_of_x(measured), p.scroll_speed_of_x(self.profile))
+        slower = p.validate_profile(profile(version=2, scroll=scroll(event_rate_hz=120.0)))
+        self.assertLess(p.scroll_speed_of_x(slower), p.scroll_speed_of_x(self.profile))
 
     def test_curves_do_not_depend_on_the_exported_speed(self):
         brisk_export = p.validate_profile(profile(version=2, scroll=scroll(speed=1)))

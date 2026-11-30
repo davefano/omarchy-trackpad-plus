@@ -456,7 +456,10 @@ accelerate the way macOS does at the chosen **Scroll speed**, which starts at
 the Mac's own setting (macOS's default is 0.3125). The curve is relative to the
 profile's slowest setting, which moves content exactly as far as your fingers
 travel on this display when the main panel's **Scroll Speed** is 1.00; Scroll
-Speed still multiplies it.
+Speed still multiplies it. macOS apps receive slow scrolling rounded up to whole
+points, which makes it run ahead of the finger; Trackpad Plus follows Apple's
+underlying curve instead. A 30-second
+[scroll check](tools/macos/README.md#scroll-check) measures your Mac's values.
 
 Content tracks the finger in apps that scroll by pixels, such as GTK apps.
 Chromium-based browsers and Electron apps multiply Wayland touchpad scrolling
