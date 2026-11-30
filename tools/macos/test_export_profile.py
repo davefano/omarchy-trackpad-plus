@@ -160,5 +160,35 @@ class CheckTests(unittest.TestCase):
         self.assertTrue(self.profile['driver']['verified'].startswith('probe '))
 
 
+class ScrollExportTests(unittest.TestCase):
+    DEVICE = {'HIDScrollAccelCurves': [{'HIDAccelIndex': 0, 'HIDAccelGainLinear': 65536,
+                                         'HIDAccelTangentSpeedLinear': 393216,
+                                         'HIDAccelTangentSpeedParabolicRoot': 786432}],
+              'HIDScrollResolution': 400 << 16}
+
+    def export(self, device, properties, *others):
+        services = [{'HIDEventServiceProperties': p} for p in (*others, properties)]
+        with mock.patch.object(e, 'ioreg', lambda *args: services):
+            return e.scroll_curves(device)
+
+    def test_scroll_curves_read_the_live_speed_and_default_rate(self):
+        scroll = self.export(self.DEVICE, {'HIDTrackpadScrollAcceleration': 20480})
+        self.assertEqual(scroll['speed'], 0.3125)
+        self.assertEqual((scroll['resolution_dpi'], scroll['rate_hz']), (400, 67))
+        self.assertEqual(scroll['curves'][0], {'index': 0, 'linear': 65536, 'parabolic': 0, 'cubic': 0,
+                                               'quartic': 0, 'tangent_linear': 393216, 'tangent_root': 786432})
+        pp.validate_scroll(scroll)
+
+    def test_scroll_curves_are_omitted_when_macos_has_none_to_apply(self):
+        self.assertIsNone(self.export({'HIDScrollResolution': 400 << 16}, {'HIDTrackpadScrollAcceleration': 20480}))
+        self.assertIsNone(self.export(self.DEVICE, {}))
+        self.assertIsNone(self.export(self.DEVICE, {'HIDTrackpadScrollAcceleration': -65536}))
+        self.assertIsNone(self.export(dict(self.DEVICE, HIDScrollResolution=0), {'HIDTrackpadScrollAcceleration': 20480}))
+
+    def test_the_trackpads_setting_wins_over_a_mouse_listed_first(self):
+        scroll = self.export(self.DEVICE, {'HIDTrackpadScrollAcceleration': 20480}, {'HIDScrollAcceleration': 65536})
+        self.assertEqual(scroll['speed'], 0.3125)
+
+
 if __name__ == '__main__':
     unittest.main()

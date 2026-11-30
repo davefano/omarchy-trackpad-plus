@@ -276,7 +276,7 @@ Rectangle {
     }
     function profileRows() {
       return [
-        {file: "mac.json", name: "MacBook Pro (M1 Pro)", sha256: "a".repeat(64), tracking_speed: 0.875,
+        {file: "mac.json", name: "MacBook Pro (M1 Pro)", sha256: "a".repeat(64), tracking_speed: 0.875, exported: "2026-09-30",
          speeds: [0, 0.125, 0.5, 0.6875, 0.875, 1, 1.5, 2, 2.5, 3]},
         {file: "broken.json", error: "Unsupported pointer profile format"}
       ]
@@ -291,7 +291,7 @@ Rectangle {
       var row = findChild(editor, "profileRow0")
       verify(row !== null)
       compare(row.contentItem.textFormat, Text.PlainText)
-      compare(row.contentItem.text, name)
+      compare(row.contentItem.text, name + " · mac.json · 2026-09-30")
       verify(row.contentItem.implicitWidth > 100, "the tag is rendered as text rather than an image")
     }
     function test_incomplete_import_warns_and_reapplies_existing_profile() {
@@ -327,7 +327,8 @@ Rectangle {
       compare(editor.draft.imported.file, "mac.json")
       compare(editor.draft.imported.tracking_speed, 0.875, "starts at the Mac's own setting")
       verify(!findChild(editor, "curvePlot").visible, "an imported curve has no chart, handles or spinners")
-      compare(findChild(editor, "profileRow0").text, "MacBook Pro (M1 Pro)")
+      compare(findChild(editor, "profileRow0").text, "MacBook Pro (M1 Pro) · mac.json · 2026-09-30")
+      compare(findChild(editor, "profilesHeading").text, "Imported profiles · ~/.config/trackpad-plus/profiles")
       verify(findChild(editor, "profileRow0").selected)
       verify(!findChild(editor, "profileRow1").enabled, "invalid files are listed but cannot be chosen")
       var slider = findChild(editor, "trackingSpeed")
@@ -391,6 +392,69 @@ Rectangle {
       editor.begin()
       verify(!findChild(editor, "reapplyProfile").visible, "a missing file cannot be re-applied")
       verify(findChild(editor, "importedDrift").text.indexOf("gone") >= 0)
+    }
+    function scrollRows() {
+      const rows = profileRows()
+      rows[0].scroll_speed = 0.3125
+      rows[0].scroll_speeds = [0, 0.125, 0.3125, 0.5, 0.6875, 0.875, 1, 1.5, 2, 2.5, 3]
+      rows.push({file: "old.json", name: "MacBook Air", sha256: "b".repeat(64), tracking_speed: 1,
+                 speeds: [0, 1], scroll_error: "No scroll curves; export it again with the current exporter"})
+      return rows
+    }
+    function test_macos_scroll_uses_the_profiles_scroll_speed() {
+      editor.kind = "scroll"
+      editor.saved = {profile: "mac", curve: Curve.scrollDefaults()}
+      editor.profiles = scrollRows()
+      editor.begin()
+      editor.choose("imported")
+      verify(editor.dirty)
+      compare(editor.draft.imported.scroll_speed, 0.3125, "starts at the Mac's own scroll setting")
+      verify(editor.draft.imported.tracking_speed === undefined)
+      verify(findChild(editor, "importedScrollSummary").visible)
+      verify(!findChild(editor, "profileRow1").enabled, "invalid files cannot be chosen")
+      verify(!findChild(editor, "profileRow2").enabled, "profiles without scroll curves cannot be chosen")
+      compare(findChild(editor, "profileRow2").text, "old.json · No scroll curves; export it again with the current exporter")
+      const slider = findChild(editor, "trackingSpeed")
+      verify(slider.visible)
+      compare(slider.value, 2)
+      slider.forceActiveFocus()
+      keyClick(Qt.Key_Right)
+      compare(editor.draft.imported.scroll_speed, 0.5)
+      keyClick(Qt.Key_Left)
+      mouseClick(findChild(editor, "applyCurve"))
+      compare(applied.count, 1)
+      compare(applied.signalArguments[0][0].imported.scroll_speed, 0.3125)
+      const request = Curve.scrollRequest(applied.signalArguments[0][0])
+      compare(JSON.stringify(Object.keys(request.imported).sort()), JSON.stringify(["file", "scroll_speed", "sha256"]))
+      settle()
+    }
+    // Leave the editor's layout as init() expects, so the next test's clicks land where it looks.
+    function settle() {
+      editor.profiles = []
+      editor.kind = "pointer"
+      editor.choose("adaptive")
+      wait(50)
+    }
+    function test_pointer_editor_ignores_missing_scroll_curves() {
+      editor.profiles = scrollRows()
+      editor.choose("imported")
+      verify(findChild(editor, "profileRow2").enabled, "pointer curves still work without scroll curves")
+      verify(!findChild(editor, "importedScrollSummary").visible)
+      settle()
+    }
+    function test_scroll_choices_fit() {
+      editor.kind = "scroll"
+      editor.begin()
+      wait(50)
+      let right = 0
+      for (const id of ["mac", "imported", "custom"]) {
+        const choice = findChild(editor, "profileChoice-" + id)
+        verify(choice.visible && choice.width > 60)
+        const left = choice.mapToItem(editor, 0, 0).x
+        verify(left >= right, id + " follows the previous choice")
+        right = choice.mapToItem(editor, choice.width, 0).x
+      }
+      verify(right <= editor.width + 0.5)
     }
     function test_profile_choices_fit_with_custom_last() {
       var right = 0

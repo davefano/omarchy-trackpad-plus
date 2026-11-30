@@ -49,14 +49,18 @@ This release identifier is separate from the backend's settings schema version.
   `EVDEV_ABS_00`, or known Apple USB/Bluetooth IDs. Duplicate native names
   remain unscaled; added compositor `-N` suffixes never fall back to a base name.
   A unique exact native name can be calibrated even when it ends in digits.
-  Rendering uses saved calibration, never live hardware. Schema 6 accepts versions 1–5 without recalibrating saved
+  Rendering uses saved calibration, never live hardware. Schema 7 adds `imported_scroll`, a
+  per-interface macOS scroll curve emitted as `scroll_points` (Scroll Speed still applies);
+  it accepts versions 1–6 unchanged. Schema 6 accepted versions 1–5 without recalibrating saved
   curves; old undo records gain empty `calibration` metadata, preserving their
   original spacing. Every pointer edit saves the previous curve and calibration;
   undo payloads may restore that exact record. Device scale semantics stay the
   same. Tests point `SYSFS_INPUT`/`UDEV_DATA` at temporary trees so host devices
   never leak in.
 - `pointer_profiles.py`: stdlib-only macOS profile validation, Apple's parametric
-  transfer model, and conversion to 64-point materialized libinput curves.
+  transfer model, and conversion to 64-point materialized libinput curves. Version 2
+  profiles add scroll curves; `convert_scroll` models IOHIDScrollAccelerator relative to
+  the first curve's slow-speed slope, anchored to the panel's px/mm.
   `profiles DEVICE` lists profile files and per-interface resolution sources.
 - `tools/macos/`: read-only exporter, optional AppKit movement probe, and a
   contributor-checked M1 Pro profile. These tools do not run in the plugin.

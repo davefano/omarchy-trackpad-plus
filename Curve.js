@@ -81,6 +81,11 @@ function label(feel) {
   return ({ adaptive: "System", flat: "Flat", mac: "Mac-inspired" })[feel.profile] || "Custom"
 }
 
+// The macOS slider position a reference or converted curve was made for (pointer or scroll).
+function importedSpeed(imported) {
+  return imported.tracking_speed !== undefined ? imported.tracking_speed : imported.scroll_speed
+}
+
 // Fresh Apply converts the file again; explicit pointer_restore sends its saved record separately.
 function request(feel) {
   var value = { profile: feel.profile, curve: copy(feel.curve) }
@@ -88,8 +93,14 @@ function request(feel) {
     var imported = feel.imported
     value.imported = { file: imported.file, sha256: imported.sha256 }
     if (imported.tracking_speed !== undefined) value.imported.tracking_speed = imported.tracking_speed
+    if (imported.scroll_speed !== undefined) value.imported.scroll_speed = imported.scroll_speed
   }
   return value
+}
+
+// Scroll Undo resends its converted record, which restores without the profile file.
+function scrollRequest(feel) {
+  return feel.profile === "imported" && feel.imported && feel.imported.devices ? copy(feel) : request(feel)
 }
 
 // Equal feels apply the same curve: a reference and its converted curve share file, digest and speed.
@@ -97,17 +108,20 @@ function same(a, b) {
   function key(feel) {
     var value = { profile: feel.profile, curve: feel.curve }
     if (feel.profile === "imported")
-      value.imported = feel.imported ? [feel.imported.file, feel.imported.sha256, feel.imported.tracking_speed] : null
+      value.imported = feel.imported ? [feel.imported.file, feel.imported.sha256, importedSpeed(feel.imported)] : null
     return JSON.stringify(value)
   }
   return key(a) === key(b)
 }
 
 function fromScrollSettings(settings) {
-  return {
+  var feel = {
     profile: settings.scroll_curve_preset || "mac",
     curve: normalize(settings.scroll_curve || scrollDefaults())
   }
+  // Like the pointer, the converted macOS scroll curve travels with the feel for Undo.
+  if (feel.profile === "imported" && settings.imported_scroll) feel.imported = copy(settings.imported_scroll)
+  return feel
 }
 
-if (typeof module !== "undefined") module.exports = { defaults, scrollDefaults, presetForScale, copy, normalize, gain, points, sampledGain, adjust, fromSettings, fromScrollSettings, usesCurve, label, request, same }
+if (typeof module !== "undefined") module.exports = { defaults, scrollDefaults, presetForScale, copy, normalize, gain, points, sampledGain, adjust, fromSettings, fromScrollSettings, usesCurve, label, importedSpeed, request, scrollRequest, same }

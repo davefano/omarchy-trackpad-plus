@@ -68,6 +68,31 @@ def tracking_speed():
     return round(scaling * pp.FIXED) / pp.FIXED
 
 
+def scroll_speed():
+    """The live HIDTrackpadScrollAcceleration (16.16), or None when the Mac does not publish one."""
+    services = [service.get('HIDEventServiceProperties') or {} for service in ioreg('-k', 'HIDEventServiceProperties')]
+    # The trackpad's own setting wins over a generic one any service, such as a mouse, publishes.
+    for key in ('HIDTrackpadScrollAcceleration', 'HIDScrollAcceleration'):
+        for properties in services:
+            if isinstance(properties.get(key), int):
+                return properties[key] / pp.FIXED
+    return None
+
+
+def scroll_curves(device):
+    """Apple's trackpad scroll curves, as IOHIDPointerScrollFilter sets them up, or None."""
+    curves = device.get('HIDScrollAccelCurves')
+    resolution = device.get('HIDScrollResolutionY', device.get('HIDScrollResolution'))
+    speed = scroll_speed()
+    if not curves or not isinstance(resolution, int) or resolution <= 0 or speed is None or speed < 0:
+        return None
+    rate = device.get('HIDScrollReportRate')
+    return {'curves': [{key: int(curve.get(field, 0)) for key, field in CURVE_KEYS.items()} for curve in curves],
+            'speed': speed, 'resolution_dpi': resolution / pp.FIXED,
+            # setupScrollAcceleration defaults the rate to FRAME_RATE when the device sets none.
+            'rate_hz': rate / pp.FIXED if isinstance(rate, int) and rate else pp.FRAME_RATE}
+
+
 def builtin_display():
     screens = json.loads(run('osascript', '-l', 'JavaScript', '-e', DISPLAY_SCRIPT))
     screen = next((s for s in screens if s['builtin']), None)
@@ -93,8 +118,9 @@ def export(device):
     rate = device['HIDPointerReportRate']
     version = run('sw_vers', '-productVersion').decode().strip()
     build = run('sw_vers', '-buildVersion').decode().strip()
+    scroll = scroll_curves(device)
     profile = {
-        'format': pp.FORMAT, 'version': 1, 'kind': 'apple-parametric', 'name': name[:80],
+        'format': pp.FORMAT, 'version': 2 if scroll else 1, 'kind': 'apple-parametric', 'name': name[:80],
         'tracking_speed': speed,
         # Keep the device's order: IOHIDFamily walks the array as stored.
         'curves': [{key: int(curve.get(field, 0)) for key, field in CURVE_KEYS.items()}
@@ -105,8 +131,10 @@ def export(device):
         'source': {'os': f'macOS {version} ({build})', 'model': hardware.get('machine_model', ''),
                    'device': device.get('Product', 'Trackpad'), 'transport': device.get('Transport', ''),
                    'exported': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
-                   'exporter': 1},
+                   'exporter': 2},
     }
+    if scroll:
+        profile['scroll'] = scroll
     return pp.validate_profile(profile)
 
 
@@ -281,8 +309,10 @@ def main():
     stem = re.sub(r'[^A-Za-z0-9.]+', '-', profile['source']['model'] or 'mac')
     output = args.output or Path(f'{stem}.json')
     output.write_text(json.dumps(profile, indent=2, ensure_ascii=False) + '\n')
-    print(f"Wrote {output} — {profile['name']}, {len(profile['curves'])} curves.")
-    print('Copy it to ~/.config/trackpad-plus/profiles/ on Omarchy and choose it under Pointer feel → macOS.')
+    scroll = f", {len(profile['scroll']['curves'])} scroll curves" if 'scroll' in profile else ', no scroll curves'
+    print(f"Wrote {output} — {profile['name']}, {len(profile['curves'])} curves{scroll}.")
+    where = 'Pointer feel → macOS and Scroll acceleration → macOS' if 'scroll' in profile else 'Pointer feel → macOS'
+    print(f'Copy it to ~/.config/trackpad-plus/profiles/ on Omarchy and choose it under {where}.')
 
 
 if __name__ == '__main__':

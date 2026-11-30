@@ -16,6 +16,24 @@ spec=importlib.util.spec_from_file_location('trackpads',Path(__file__).with_name
 m=importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
 MAC_PROFILE = Path(__file__).with_name('tools') / 'macos' / 'profiles' / 'MacBookPro18-3.json'
+# The shipped profile has no scroll curves; scroll tests add a MacBookPro18,3 export's (macOS 27.2.1).
+SCROLL_CURVES = [(0, 65536, 0, 393216, 786432), (8192, 62259, 39322, 406323, 786432),
+                 (32768, 58982, 58982, 419430, 786432), (45056, 55706, 78643, 432538, 786432),
+                 (57344, 52429, 91750, 445645, 786432), (65536, 49152, 104858, 458752, 786432),
+                 (98304, 45875, 117965, 471859, 786432), (131072, 42598, 131072, 484966, 786432),
+                 (163840, 39322, 144179, 498074, 786432), (196608, 36045, 157286, 511181, 786432)]
+SCROLL_FILE = 'MacBookPro18-3-scroll.json'
+
+
+def scroll_profile_bytes():
+    profile = json.loads(MAC_PROFILE.read_text())
+    profile['version'] = 2
+    profile['scroll'] = {'curves': [dict(zip(('index', 'linear', 'parabolic', 'tangent_linear', 'tangent_root'), row),
+                                         cubic=0, quartic=0) for row in SCROLL_CURVES],
+                         'speed': 0.3125, 'resolution_dpi': 400, 'rate_hz': 67}
+    return json.dumps(profile).encode()
+
+
 PANEL = [{'name': 'eDP-1', 'width': 3024, 'height': 1890, 'scale': 2.0, 'physicalWidth': 302, 'focused': True}]
 try:
     ctypes.CDLL('libinput.so.10')
@@ -790,6 +808,12 @@ class TrackpadTests(unittest.TestCase):
         (directory / MAC_PROFILE.name).write_bytes(MAC_PROFILE.read_bytes())
         return directory
 
+    def scroll_profiles_dir(self):
+        """The shipped profile plus a version 2 copy carrying scroll curves."""
+        directory = self.profiles_dir()
+        (directory / SCROLL_FILE).write_bytes(scroll_profile_bytes())
+        return directory
+
     def compositor(self, *command, monitors=PANEL):
         if command == ('monitors', '-j'):
             return json.dumps(monitors)
@@ -833,6 +857,148 @@ class TrackpadTests(unittest.TestCase):
         self.assertNotIn('units_per_mm', lua)
         self.assertEqual(state['devices']['apple']['previous_pointer_feel']['profile'], 'adaptive')
         self.assertEqual(m.migrate(state), state)
+
+    def scroll_state(self, pointer_import=False):
+        """Apple group whose scrolling uses a profile's macOS scroll curves."""
+        if pointer_import:
+            state = self.imported_state()
+        else:
+            self.profiles_dir()
+            units = {'apple-inc.-magic-trackpad': 47.6, 'apple-inc.-magic-trackpad-1': 47.6}
+            with patch.object(m, 'hypr', side_effect=self.compositor), patch.object(m, 'save'), NATIVE():
+                state = m.change(m.migrate(self.state), 'apple', 'units_per_mm', units)
+        (m.PROFILES / SCROLL_FILE).write_bytes(scroll_profile_bytes())
+        with patch.object(m, 'hypr', side_effect=self.compositor), patch.object(m, 'save'), NATIVE():
+            return m.change(state, 'apple', 'scroll_feel',
+                            {'profile': 'imported', 'curve': m.DEFAULT_SCROLL_CURVE, 'imported': self.reference(SCROLL_FILE)})
+
+    def test_macos_scroll_is_converted_per_interface_and_emitted(self):
+        state = self.scroll_state()
+        group = state['devices']['apple']
+        settings = group['settings']
+        scroll = settings['imported_scroll']
+        self.assertTrue(settings['scroll_progressive'])
+        self.assertEqual(settings['scroll_curve_preset'], 'imported')
+        self.assertEqual(settings['accel_profile'], 'custom')  # scroll points need libinput's custom profile
+        self.assertEqual(settings['scroll_factor'], 0.2)  # Scroll Speed stays a multiplier
+        self.assertEqual(scroll['scroll_speed'], 0.3125)  # the Mac's own setting by default
+        self.assertEqual(scroll['px_per_mm'], round(3024 / 2 / 302, 6))
+        self.assertEqual(set(scroll['devices']), {'apple-inc.-magic-trackpad', 'apple-inc.-magic-trackpad-1'})
+        device = scroll['devices']['apple-inc.-magic-trackpad']
+        expected = m.pointer_profiles.convert_scroll(m.pointer_profiles.load_profile(scroll_profile_bytes()),
+                                                     47.6, 3024 / 2 / 302)
+        self.assertEqual(device['points'], expected['points'])
+        lua = m.lua_for({'apple': group})
+        for name in scroll['devices']:
+            line = next(line for line in lua.splitlines() if json.dumps(name) in line)
+            self.assertIn(f'scroll_points = "{device["step"]:.4f} 0.000000 ', line)
+            self.assertIn('scroll_factor = 0.2', line)
+            self.assertEqual(line.count('scroll_points'), 1)
+        self.assertNotIn('imported_scroll', lua)
+        self.assertEqual(group['previous_scroll_feel'], {'profile': 'mac', 'curve': m.DEFAULT_SCROLL_CURVE})
+        self.assertEqual(m.migrate(state), state)
+
+    def test_scroll_speed_selects_apples_scroll_curve(self):
+        self.scroll_profiles_dir()
+        group = {'id': 'apple', 'label': 'Apple', 'names': ['apple-spi-trackpad'], 'settings': {}}
+        with patch.object(m, 'machine_model', return_value='Apple MacBook Pro (14-inch, M1 Pro, 2021)'):
+            default = m.import_scroll(group, self.reference(SCROLL_FILE), PANEL[0])
+            same = m.import_scroll(group, dict(self.reference(SCROLL_FILE), scroll_speed=0.3125), PANEL[0])
+            brisk = m.import_scroll(group, dict(self.reference(SCROLL_FILE), scroll_speed=1), PANEL[0])
+        self.assertEqual(same, default)
+        self.assertEqual(brisk['scroll_speed'], 1)
+        self.assertGreater(brisk['devices']['apple-spi-trackpad']['points'][20],
+                           default['devices']['apple-spi-trackpad']['points'][20])
+        for bad in (3.5, -0.1, True, '1'):
+            with self.assertRaises(ValueError):
+                m.validate_change('scroll_feel', {'profile': 'imported', 'curve': m.DEFAULT_SCROLL_CURVE,
+                                                  'imported': dict(self.reference(), scroll_speed=bad)})
+        with self.assertRaisesRegex(ValueError, 'Only imported'):
+            m.validate_change('scroll_feel', {'profile': 'mac', 'curve': m.DEFAULT_SCROLL_CURVE,
+                                              'imported': self.reference()})
+
+    def test_macos_scroll_restores_exactly_and_leaves_the_pointer_import_alone(self):
+        state = self.scroll_state(pointer_import=True)
+        pointer = copy.deepcopy(state['devices']['apple']['settings']['imported_curve'])
+        scroll = copy.deepcopy(state['devices']['apple']['settings']['imported_scroll'])
+        with patch.object(m, 'hypr', side_effect=self.compositor), patch.object(m, 'save'), NATIVE():
+            state = m.change(state, 'apple', 'scroll_feel', {'profile': 'mac', 'curve': m.DEFAULT_SCROLL_CURVE})
+            group = state['devices']['apple']
+            self.assertNotIn('imported_scroll', group['settings'])
+            self.assertEqual(group['previous_scroll_feel']['imported'], scroll)
+            # The source file is no longer needed: the converted record restores as it was.
+            (m.PROFILES / SCROLL_FILE).unlink()
+            state = m.change(state, 'apple', 'scroll_feel', group['previous_scroll_feel'])
+        settings = state['devices']['apple']['settings']
+        self.assertEqual(settings['imported_scroll'], scroll)
+        self.assertEqual(settings['scroll_curve_preset'], 'imported')
+        self.assertEqual(settings['imported_curve'], pointer)
+        self.assertEqual(settings['curve_preset'], 'imported')
+
+    def test_macos_scroll_needs_scroll_curves_and_a_display_size(self):
+        self.scroll_profiles_dir()
+        group = {'id': 'apple', 'label': 'Apple', 'names': ['apple-spi-trackpad'],
+                 'settings': {'units_per_mm': {'apple-spi-trackpad': 98.65}}}
+        with self.assertRaisesRegex(ValueError, 'no scroll curves'):
+            m.import_scroll(group, self.reference(MAC_PROFILE.name), PANEL[0])
+        with self.assertRaisesRegex(ValueError, 'display size'):
+            m.import_scroll(group, self.reference(SCROLL_FILE), dict(PANEL[0], physicalWidth=0))
+        with patch.object(m, 'hypr', side_effect=self.compositor):
+            listing = m.list_profiles(group)
+        rows = {row['file']: row for row in listing['profiles']}
+        self.assertEqual(rows[SCROLL_FILE]['scroll_speed'], 0.3125)
+        self.assertEqual(rows[SCROLL_FILE]['scroll_speeds'][:3], [0, 0.125, 0.3125])  # the Mac's own stop
+        self.assertEqual(len(rows[SCROLL_FILE]['scroll_speeds']), 11)
+        self.assertNotIn('scroll_error', rows[SCROLL_FILE])
+        self.assertEqual(rows[MAC_PROFILE.name]['exported'], '2026-10-01')
+        self.assertIn('no scroll curves', rows[MAC_PROFILE.name]['scroll_error'].lower())
+        self.assertNotIn('error', rows[MAC_PROFILE.name])  # its pointer curves still work
+        with patch.object(m.Path, 'home', return_value=Path('/nonexistent-home')):
+            self.assertEqual(m.list_profiles(group)['display_directory'], str(m.PROFILES))  # outside home: as is
+        with patch.object(m.Path, 'home', return_value=m.PROFILES.parent):
+            self.assertEqual(m.list_profiles(group)['display_directory'], '~/' + m.PROFILES.name)
+        with patch.object(m, 'hypr', side_effect=lambda *c: self.compositor(*c, monitors=[dict(PANEL[0], physicalWidth=0)])):
+            rows = {row['file']: row for row in m.list_profiles(group)['profiles']}
+        self.assertIn('display size', rows[SCROLL_FILE]['scroll_error'])
+
+    def test_new_interfaces_keep_their_own_scroll_until_macos_scroll_is_reapplied(self):
+        state = self.scroll_state()
+        group = state['devices']['apple']
+        group['names'].append('apple-inc.-magic-trackpad-2')
+        m.validate_state(state)
+        line = next(line for line in m.lua_for({'apple': group}).splitlines()
+                    if '"apple-inc.-magic-trackpad-2"' in line)
+        self.assertIn('scroll_factor = 0.2', line)
+        self.assertIn('scroll_points = ' + json.dumps(m.scroll_profile(m.DEFAULT_SCROLL_CURVE)), line)
+        with patch.object(m, 'hypr', side_effect=self.compositor):
+            row = m.snapshot(state, {'apple': group}, PANEL[0])['devices'][0]
+        self.assertEqual(row['imported_scroll_missing_interfaces'], ['apple-inc.-magic-trackpad-2'])
+        self.assertFalse(row['imported_scroll_drift'])
+        row = m.snapshot(state, {'apple': group}, dict(PANEL[0], scale=1.5))['devices'][0]
+        self.assertTrue(row['imported_scroll_drift'])
+
+    def test_imported_scroll_settings_are_validated_like_any_other(self):
+        state = self.scroll_state()
+        settings = state['devices']['apple']['settings']
+        broken = copy.deepcopy(state)
+        broken['devices']['apple']['previous_scroll_feel'] = {
+            'profile': 'imported', 'curve': m.DEFAULT_SCROLL_CURVE, 'imported': self.reference(SCROLL_FILE)}
+        with self.assertRaisesRegex(ValueError, 'Invalid imported scroll profile'):
+            m.validate_state(broken)
+        broken = copy.deepcopy(state)
+        broken['devices']['apple']['settings']['scroll_curve_preset'] = 'mac'
+        with self.assertRaisesRegex(ValueError, 'imported scroll profile needs'):
+            m.validate_state(broken)
+        broken = copy.deepcopy(state)
+        broken['devices']['apple']['settings']['imported_scroll']['devices']['stranger-touchpad'] = \
+            copy.deepcopy(settings['imported_scroll']['devices']['apple-inc.-magic-trackpad'])
+        with self.assertRaisesRegex(ValueError, 'belong to saved interfaces'):
+            m.validate_state(broken)
+        broken = copy.deepcopy(state)
+        points = broken['devices']['apple']['settings']['imported_scroll']['devices']['apple-inc.-magic-trackpad']['points']
+        points.reverse()
+        with self.assertRaisesRegex(ValueError, 'slow down'):
+            m.validate_state(broken)
 
     def test_tracking_speed_selects_apples_curve_for_that_slider_position(self):
         self.profiles_dir()
@@ -998,7 +1164,7 @@ class TrackpadTests(unittest.TestCase):
                                  scroll_progressive=True, scroll_curve=dict(m.DEFAULT_SCROLL_CURVE))
         before = m.lua_for(state['devices'])
         updated = m.migrate(state)
-        self.assertEqual(updated['version'], 6)
+        self.assertEqual(updated['version'], 7)
         self.assertEqual(updated['devices'], state['devices'])
         self.assertEqual(m.lua_for(updated['devices']), before)
 

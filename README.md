@@ -447,6 +447,28 @@ Choosing **System** or **Flat** again disables progressive scrolling. Turning
 **Progressive Scrolling** off restores linear scrolling while keeping your
 pointer curve and saved scroll curve.
 
+### macOS scrolling
+
+Choose **macOS** under **Scroll acceleration** to scroll with your Mac's own
+scroll curve. It needs a profile exported with scroll curves by the current
+exporter; older exports are listed with "No scroll curves". Faster swipes
+accelerate the way macOS does at the chosen **Scroll speed**, which starts at
+the Mac's own setting (macOS's default is 0.3125). The curve is relative to the
+profile's slowest setting, which moves content exactly as far as your fingers
+travel on this display when the main panel's **Scroll Speed** is 1.00; Scroll
+Speed still multiplies it.
+
+Content tracks the finger in apps that scroll by pixels, such as GTK apps.
+Chromium-based browsers and Electron apps multiply Wayland touchpad scrolling
+by 12. To scroll them 1:1, add Hyprland window rules such as
+`o.window({ tag = "chromium-based-browser" }, { scroll_touchpad = 1 / 12 })`;
+browsers Omarchy does not tag (such as Brave Origin) and Electron apps need a
+rule for their window class. Momentum after you lift your fingers is up to each
+app; Chromium starts its own fling on Wayland.
+Like the pointer profile, the curve is converted for the display, so a scale
+change asks for **Re-apply**. See
+[How macOS scrolls](tools/macos/README.md#how-macos-scrolls).
+
 ## How pointer feel works
 
 <img src="assets/screenshots/pointer-feel.png" alt="Custom pointer curve on a MacBook Air M2: precision 0.0100, start 0%, end 100%, and fast swipes 0.3500, on a 0–1× chart" width="430">
@@ -580,8 +602,9 @@ Good to know:
   included M1 Pro profile; this is not a guarantee for other hardware. Stroke starts can still differ, because libinput times the
   first movement after a pause differently from macOS; see
   [What a curve cannot copy](tools/macos/README.md#what-a-curve-cannot-copy).
-- This option affects pointer movement only. Existing progressive scrolling stays
-  independent; matching Apple's scrolling and inertia is separate work.
+- This option affects pointer movement only. To match Apple's scrolling too,
+  choose **macOS** under **Scroll acceleration** (see
+  [macOS scrolling](#macos-scrolling)). Inertia is up to each app.
 - A trackpad interface attached after Apply may have no converted curve yet. It
   retains native tracking and scrolling, and the panel marks the import incomplete.
   Existing converted interfaces keep their profile and progressive scrolling.

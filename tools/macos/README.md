@@ -107,6 +107,38 @@ the pointer felt laggy and too fast. Measured, pointer events trailed the raw fr
 speeds, although Apple's accelerator still matched every event. The probe therefore uses
 AppKit's public `NSTouch`, which leaves the pointer feeling native.
 
+## How macOS scrolls
+
+Version 2 profiles also record the trackpad's `HIDScrollAccelCurves`, the live
+`HIDTrackpadScrollAcceleration` (the scroll curve index macOS uses, 0.3125 by
+default), and the scroll accelerator's resolution and rate (`hidutil dump
+services` shows `IOHIDScrollAccelerator` with Resolution 400 and Rate 67 on the
+MacBook Pro 14"). Sources: Apple's IOHIDFamily `IOHIDPointerScrollFilter.cpp`
+(`setupScrollAcceleration`), `IOHIDAcceleration.cpp`
+(`IOHIDScrollAccelerator::accelerate`) and `IOHIDAccelerationAlgorithm.cpp`.
+
+1. For each scroll event, `IOHIDScrollAccelerator` averages the last few deltas
+   and event gaps `t` (ms × rate/67, clamped to 1–150) and estimates
+   `velocity = (A·t² − B·t + C) · |Δ| · rate/67`, with `A = 0x2`, `B = 0x3bb` and
+   `C = 0x18041` in 16.16 fixed point.
+2. The parametric curve `f` (the same three segments as the pointer) receives
+   `velocity × rate / resolution`, and the event is scaled by `f(x) / velocity`.
+3. Apple's scroll deltas have no published physical scale, so Trackpad Plus keeps
+   the ratio `f(x) / (linear₀ · x)`, relative to the slow-speed slope of the
+   profile's first (slowest) curve, and anchors that slope to the finger: at speed
+   0 content moves as many logical pixels as the finger travels on the Linux
+   display. Other speeds keep Apple's relative change, including its lower
+   slow-speed slope at higher settings (0.925× at 0.3125 on the MacBook Pro 14"),
+   and the result does not depend on the speed the Mac used when exported.
+
+Assumed, and not yet measured on a Mac: scroll deltas count `resolution_dpi` per
+inch of finger travel (so the resolution cancels) and arrive at the profile's
+measured pointer event rate. As for the pointer, the converter places the last two
+of libinput's 64 `scroll_points` on Apple's tangent line, so extrapolation is exact
+up to the square-root knee (about 400 mm/s at 0.3125) and overshoots beyond it. On
+a 31 units/mm sensor at 0.3125 it stays within 2.4 % of the model below 5 mm/s,
+0.3 % over 15–400 mm/s and 22 % over 400–800 mm/s.
+
 ## Trackpad resolution
 
 Trackpad Plus needs each trackpad's resolution in units per millimetre, because libinput's

@@ -669,6 +669,25 @@ console.log('Pointer state reconciliation race and progressive-scroll imported-d
 
 {
   const ctx = context();
+  Object.assign(ctx.devices[0].settings, { accel_profile: 'custom', scroll_progressive: true, scroll_curve_preset: 'imported',
+    imported_scroll: { name: 'MacBook Pro (M1 Pro)', file: 'MacBookPro18-3.json', sha256: 'a'.repeat(64),
+      scroll_speed: 0.3125, px_per_mm: 4.4, devices: { apple: { units_per_mm: 31, step: 0.3, points: [0, 1] } } } });
+  ctx.devices[0].imported_scroll_missing_interfaces = ['apple-2'];
+  ctx.loadSelection();
+  assert.equal(ctx.scrollFeel.profile, 'imported');
+  assert.equal(ctx.scrollFeel.imported.scroll_speed, 0.3125);
+  assert.equal(ctx.scrollMissingInterfaces[0], 'apple-2');
+  ctx.selectDevice('dell');
+  assert.equal(ctx.scrollFeel.profile, 'mac', 'macOS scrolling belongs to the selected device');
+  assert.equal(ctx.scrollMissingInterfaces.length, 0);
+  const scrollSummary = qml.match(/objectName: "scrollFeelSummary"[\s\S]*?font\.pixelSize: Style\.font\.caption/)[0];
+  assert.match(scrollSummary, /textFormat: Text\.PlainText/, 'scroll subtitle must keep imported markup literal');
+  assert.match(scrollSummary, /elide: Text\.ElideRight/);
+}
+console.log('macOS scroll selection state passed.');
+
+{
+  const ctx = context();
   ctx.devices[0].imported_missing_interfaces = ['apple-inc.-magic-trackpad-2'];
   ctx.loadSelection();
   assert.equal(ctx.pointerMissingInterfaces[0], 'apple-inc.-magic-trackpad-2');
@@ -676,6 +695,6 @@ console.log('Pointer state reconciliation race and progressive-scroll imported-d
   assert.equal(ctx.pointerMissingInterfaces.length, 0, 'missing-interface notices belong to the selected device');
   const summary = qml.match(/objectName: "pointerFeelSummary"[\s\S]*?font\.pixelSize: Style\.font\.caption/)[0];
   assert.match(summary, /textFormat: Text\.PlainText/, 'profile subtitle must keep imported markup literal');
-  assert.match(qml, /missingInterfaces: root\.curveKind === "pointer" \? root\.pointerMissingInterfaces : \[\]/,
-    'the warning belongs to the pointer editor, not the independent scroll editor');
+  assert.match(qml, /missingInterfaces: root\.curveKind === "pointer" \? root\.pointerMissingInterfaces : root\.scrollMissingInterfaces/,
+    'each editor shows only its own missing-interface notice');
 }
