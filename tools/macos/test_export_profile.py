@@ -264,6 +264,23 @@ class ScrollCheckTests(unittest.TestCase):
             e.main()
         self.assertNotIn('verified', json.loads(target.read_text())['scroll'])
 
+    def test_preview_prints_the_scroll_curve_for_version_2_profiles(self):
+        path = self.root / 'scroll-profile.json'
+        path.write_text(json.dumps(self.profile))
+        with mock.patch('sys.argv', ['export-profile.py', '--preview', str(path), '--units-per-mm', '31',
+                                     '--linux-width', '2560', '--linux-width-mm', '290', '--hyprland-scale', '2']), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            e.main()
+        text = output.getvalue()
+        self.assertIn('accel_profile = "custom ', text)
+        self.assertIn('240 Hz tick (assumed: twice the report rate)', text)
+        expected = pp.convert_scroll(self.profile, 31, 2560 / 2 / 290)['native']
+        self.assertIn(f'scroll_points = "{expected}"', text)
+        with mock.patch('sys.argv', ['export-profile.py', '--preview', str(PROFILE)]), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            e.main()
+        self.assertNotIn('scroll_points', output.getvalue())  # version 1: pointer only
+
     def test_short_recordings_are_rejected(self):
         path = self.root / 'scroll.csv'
         path.write_text('# trackpad-plus scroll probe 1\n')

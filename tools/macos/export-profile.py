@@ -151,6 +151,26 @@ def preview(profile, units_per_mm, monitor):
     print('Largest difference from macOS by finger speed (mm/s): '
           + ', '.join(f'{band} {error:.1f} %' for band, error in result['error_bands'].items()))
     print(f"\naccel_profile = \"{result['native']}\"")
+    if 'scroll' in profile:
+        preview_scroll(profile, units_per_mm, monitor)
+
+
+def preview_scroll(profile, units_per_mm, monitor):
+    """Apple's scroll curve on the Linux panel, relative to the finger's own travel."""
+    px_per_mm = pp.panel_px_per_mm(monitor)
+    result = pp.convert_scroll(profile, units_per_mm, px_per_mm)
+    gain = pp.scroll_gain(profile)
+    scroll = profile['scroll']
+    tick = scroll.get('event_rate_hz', 2 * profile['driver']['report_rate_hz'])
+    measured = 'measured' if 'event_rate_hz' in scroll else 'assumed: twice the report rate'
+    print(f"\nScrolling at speed {scroll['speed']:g}, {tick:g} Hz tick ({measured})\n")
+    print(' finger mm/s   content per finger mm')
+    for speed in PREVIEW_SPEEDS:
+        print(f'{speed:12g}   {gain(speed):21.2f}×')
+    print(f"\nlibinput: {units_per_mm:g} units/mm, {px_per_mm:.3f} px per finger mm at 1×")
+    print('Largest difference from the model by finger speed (mm/s): '
+          + ', '.join(f'{band} {error:.1f} %' for band, error in result['error_bands'].items()))
+    print(f"\nscroll_points = \"{result['native']}\"")
 
 
 def read_probe(path):
